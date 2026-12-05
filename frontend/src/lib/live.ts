@@ -12,6 +12,10 @@ export async function loadState(): Promise<void> {
   S().set({
     mode: d.mode as string, dataSource: d.data_source as string, execution: d.execution as string,
     banner: (d.banner as string) ?? null, analystMode: d.analyst_mode as string, model: d.model as string,
+    aiProvider: (d.ai_provider as string) ?? "Rules", autoTrade: !!d.auto_trade,
+    enabledInstruments: (d.enabled_instruments as string[]) ?? ["XAUUSD", "BTCUSD"],
+    strategy: (d.strategy as string) ?? "liquidity_sweep", strategies: (d.strategies as Record<string, string>) ?? {},
+    scalper: (d.scalper as never) ?? null, timeframe: (d.timeframe as string) ?? "M5",
     kpis: d.kpis as Kpis, positions: d.positions as never[], equity: d.equity_curve as never[],
     session: d.session as SessionInfo, rules: d.rules as never, params: d.params as never,
     mt5: d.mt5 as Mt5Health, confirmPhrase: d.confirm_phrase as string, mt5ModeEnv: d.mt5_mode_env as string,
@@ -78,7 +82,7 @@ function handle(msg: Msg): void {
       }
       break;
     case "mt5_status":
-      s.set({ mt5: d as Mt5Health, mode: d.mode });
+      s.set({ mt5: d as Mt5Health, mode: d.mode, ...(typeof d.auto_trade === "boolean" ? { autoTrade: d.auto_trade } : {}) });
       break;
     case "mt5_sync":
       s.set({ mt5Positions: d.positions, mt5Deals: d.deals });
@@ -88,12 +92,23 @@ function handle(msg: Msg): void {
       if ((d as Mt5LogRow).kind === "order_filled") s.set({ mt5Pulse: s.mt5Pulse + 1 });
       break;
     case "mode":
-      s.set({ mode: d.mode, dataSource: d.data_source, execution: d.execution, banner: null });
+      s.set({ mode: d.mode, dataSource: d.data_source, execution: d.execution, banner: null,
+        ...(typeof d.auto_trade === "boolean" ? { autoTrade: d.auto_trade } : {}) });
       loadCandles(s.instrument).catch(() => undefined);
+      loadState().catch(() => undefined);
       break;
     case "settings":
       s.set({ rules: d.rules, params: d.params });
       break;
+    case "strategy": {
+      const changed = d.timeframe !== s.timeframe || d.strategy !== s.strategy;
+      s.set({ strategy: d.strategy, timeframe: d.timeframe, scalper: d.scalper });
+      if (changed) {
+        s.set({ candles: {}, lastCycle: {} });
+        loadCandles(s.instrument).catch(() => undefined);
+      }
+      break;
+    }
     case "kill_switch":
       play("kill");
       s.set({ kpis: s.kpis ? { ...s.kpis, kill_switch: d.engaged } : s.kpis });

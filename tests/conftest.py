@@ -86,6 +86,8 @@ class FakeMT5:
     # trading
     def order_check(self, req):
         self.checked.append(req)
+        if len(req.get("comment", "")) > 29:  # real terminal: Invalid "comment" argument -> None
+            return None
         return SimpleNamespace(retcode=self.check_retcode, comment="Done" if self.check_retcode == 0 else "Invalid stops")
 
     def order_send(self, req):

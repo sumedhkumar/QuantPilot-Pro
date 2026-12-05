@@ -27,6 +27,10 @@ class CycleContext:
     equity: float = 0.0
     tick_value: Optional[float] = None
     tick_size: Optional[float] = None
+    live: bool = False  # True when data comes from MT5 (real clock, real quotes)
+    strategy: str = "liquidity_sweep"  # liquidity_sweep | test_scalper (fixed for the whole cycle)
+    bar_seconds: int = 300  # timeframe of the bars this cycle runs on
+    snapshot: dict = field(default_factory=dict)  # MT5 symbol snapshot (bid/ask, volume limits, digits...)
     levels: list[LiquidityLevel] = field(default_factory=list)
     setups: list[Setup] = field(default_factory=list)
     setup: Optional[Setup] = None

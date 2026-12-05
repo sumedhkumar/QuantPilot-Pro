@@ -93,6 +93,45 @@ def test_rules_validation():
     assert r.update({"risk_per_trade_pct": 0.5}) == [] and r.risk_per_trade_pct == 0.5
 
 
+def test_fresh_bar_check_only_on_live_data():
+    checks, _, _ = _eval()
+    assert "Fresh bar" not in checks  # demo / backtest: no wall clock
+    checks, _, _ = _eval(bar_age_s=20)
+    assert checks["Fresh bar"].passed
+    checks, _, _ = _eval(bar_age_s=1800)  # signal from a bar 30 minutes ago (e.g. right after reconnect)
+    assert not checks["Fresh bar"].passed
+
+
+def test_price_drift_and_live_sizing():
+    # SHORT entry 2650, SL 2652 (R = $2), TP1 2646. Live bid barely moved: pass, size from live price.
+    checks, vol, _ = _eval(live_price=2649.9)
+    assert checks["Price drift"].passed
+    assert vol == 0.47  # $100 risk / ($2.10 * 100 oz) = 0.476 -> 0.47
+    # Ran 0.5R in our favour before we could fill: chasing, veto
+    checks, _, _ = _eval(live_price=2649.0)
+    assert not checks["Price drift"].passed
+    # Already beyond the stop
+    checks, _, _ = _eval(live_price=2652.5)
+    assert not checks["Price drift"].passed
+
+
+def test_price_drift_rr_must_survive_live_price():
+    # 0.29R favourable drift is inside 0.3R, but RR to TP1 drops to 3.42/2.58 = 1.33 < 2 * (1 - 0.3) = 1.4
+    checks, _, _ = _eval(live_price=2649.42)
+    assert not checks["Price drift"].passed and "RR" in checks["Price drift"].detail
+    # adverse drift (toward the stop) raises RR; same $ risk over a shorter distance = bigger lot
+    checks, vol, risk = _eval(live_price=2650.4)
+    assert checks["Price drift"].passed and vol == 0.62 and risk <= 100.0  # $100 / ($1.60 * 100)
+
+
+def test_spread_limit_is_broker_digit_independent():
+    """The Scout converts broker spread to canonical points: 3-digit gold 200 pts ($0.20) == 20 canonical pts."""
+    spread_price = 200 * 0.001
+    canonical = spread_price / SPECS["XAUUSD"].point
+    checks, _, _ = _eval(spread_points=canonical)
+    assert checks["Spread"].passed and round(canonical) == 20
+
+
 def test_paper_engine_breakeven_partial_and_tp2():
     eng = PaperEngine(10000)
     pos = eng.open(signal_id="x", instrument="XAUUSD", direction="LONG", volume=0.5, price=2650.0, sl=2648.0, tp1=2654.0, tp2=2656.0)

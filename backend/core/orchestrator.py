@@ -17,7 +17,10 @@ from ..config import INSTRUMENTS, Settings
 from .db import Database
 from .demo_data import DemoFeed
 from .events import EventHub
-from .indicators import session_for, session_info
+from .indicators import SPECS, session_for, session_info
+from .llm import build_llm
+from .power import keep_awake
+from .scalper import STRATEGIES, TEST, ScalperParams
 from .models import AgentStatus
 from .mt5_client import MT5Bridge
 from .paper_engine import PaperEngine
@@ -38,6 +41,8 @@ class RuntimeState:
     last_cycle: dict[str, dict] = field(default_factory=dict)
     mt5_sync: dict = field(default_factory=lambda: {"positions": [], "deals": []})
     last_seen_bar: dict[str, int] = field(default_factory=dict)
+    auto_trade: bool = False  # persisted: place real MT5 orders whenever MT5 is healthy
+    fell_back: bool = False  # MT5 wanted but unavailable: return to it automatically when it recovers
 
 
 class Services:
@@ -57,11 +62,65 @@ class Services:
                              path=settings.mt5_path, magic=settings.mt5_magic, deviation=settings.mt5_deviation,
                              mt5_module=mt5_module, allow_live_env=settings.mt5_mode == "live",
                              on_event=lambda kind, payload: self.hub.emit(kind, payload))
-        self.analyst = AnalystAgent(settings.anthropic_api_key, settings.anthropic_model, settings.analyst_timeout_s)
+        self.analyst = AnalystAgent(build_llm(settings))
         self.agents = [ScoutAgent(), CartographerAgent(), HunterAgent(), self.analyst, GuardianAgent(),
                        ExecutionerAgent(), ChroniclerAgent()]
         self.trades_taken = 0
         self.last_prices: dict[str, float] = {}
+        self.contract_sizes: dict[str, float] = {}  # broker contract sizes, filled by the Scout on MT5 data
+        self.state.auto_trade = bool(self.db.kv_get("auto_trade", False))
+        stored = self.db.kv_get("strategy", "liquidity_sweep")
+        self.strategy: str = stored if stored in STRATEGIES else "liquidity_sweep"
+        self.scalper = ScalperParams(**(self.db.kv_get("scalper_params", {}) or {}))
+
+    # ---------------------------------------------------------------- strategy selection
+    @property
+    def is_test(self) -> bool:
+        return self.strategy == TEST
+
+    def timeframe(self) -> str:
+        """MT5 timeframe the desk runs on: 1-minute bars for the test scalper, 5-minute for the real strategy."""
+        return "M1" if self.is_test and self.state.data_source == "mt5" else "M5"
+
+    def bar_seconds(self) -> int:
+        return 60 if self.timeframe() == "M1" else 300
+
+    def set_strategy(self, name: str) -> None:
+        self.strategy = name
+        self.db.kv_set("strategy", name)
+        self.state.last_seen_bar.clear()
+        self.state.last_cycle.clear()
+
+    def has_open_test_trade(self, instrument: str) -> bool:
+        if self.state.execution == "mt5":
+            return any(p.get("quantpilot") and p.get("instrument") == instrument and "TEST" in (p.get("comment") or "")
+                       for p in self.state.mt5_sync.get("positions", []))
+        return any(p.signal_id.startswith("TEST-") for p in self.paper.open_positions(instrument))
+
+    def set_auto_trade(self, enabled: bool) -> None:
+        self.state.auto_trade = enabled
+        self.db.kv_set("auto_trade", enabled)
+
+    def can_auto_trade(self) -> tuple[bool, str]:
+        """Whether MT5 orders may be switched on right now, with the reason when not."""
+        if not self.mt5.available:
+            return False, self.mt5.unavailable_reason()
+        if not self.mt5.is_ready():
+            issues = self.mt5.last_health.get("issues") or []
+            return False, issues[0]["fix"] if issues else "Connect MetaTrader 5 first."
+        if not self.mt5.enabled_instruments():
+            return False, "Neither XAUUSD nor BTCUSD is available at this broker: set the symbol mapping in Settings."
+        if self.mt5.account_mode() != "DEMO" and not self.mt5.live_unlocked:
+            if self.settings.mt5_mode != "live":
+                return False, "This is a REAL account. Set MT5_MODE=live in .env, restart, then unlock Live in Settings."
+            return False, "This is a REAL account. Unlock Live in Settings (type the confirmation phrase once)."
+        return True, ""
+
+    def instruments(self) -> list[str]:
+        """Instruments the desk trades right now (MT5: only symbols the broker offers)."""
+        if self.state.data_source == "mt5":
+            return [i for i in INSTRUMENTS if i in self.mt5.enabled_instruments()]
+        return list(INSTRUMENTS)
 
     # ---------------------------------------------------------------- helpers used by agents
     def clock(self) -> float:
@@ -117,13 +176,25 @@ class Services:
         trades = self.db.trades(500)
         wins = [t for t in trades if (t["pnl"] or 0) > 0]
         dd = max(0.0, (start - eq) / start * 100) if start else 0.0
-        open_risk = self.paper.open_risk() if self.state.execution == "paper" else 0.0
+        open_risk = self.paper.open_risk() if self.state.execution == "paper" else self.mt5_open_risk()
         return {"equity": round(eq, 2), "balance": self.balance(), "today_pnl": round(eq - start, 2),
                 "today_pnl_pct": round((eq - start) / start * 100, 3) if start else 0.0,
                 "win_rate": round(len(wins) / len(trades) * 100, 1) if trades else 0.0, "trades": len(trades),
                 "open_risk": open_risk, "open_risk_pct": round(open_risk / eq * 100, 2) if eq else 0.0,
                 "drawdown_pct": round(dd, 3), "dd_limit_pct": self.rules.daily_drawdown_kill_pct,
                 "kill_switch": self.guardian_state.kill_switch}
+
+    def mt5_open_risk(self) -> float:
+        """Money still at risk on open QUANT PILOT MT5 positions (entry to current SL; 0 once SL is at/through entry)."""
+        total = 0.0
+        for p in self.state.mt5_sync.get("positions", []):
+            if not p.get("quantpilot") or not p.get("sl"):
+                continue
+            inst = p.get("instrument") or ""
+            cs = self.contract_sizes.get(inst) or (SPECS[inst].contract_size if inst in SPECS else 1.0)
+            dist = (p["price_open"] - p["sl"]) if p["type"] == "BUY" else (p["sl"] - p["price_open"])
+            total += max(0.0, dist) * p["volume"] * cs
+        return round(total, 2)
 
     def positions(self) -> list[dict]:
         if self.state.execution == "mt5":
@@ -147,7 +218,9 @@ class Orchestrator:
             health = await asyncio.to_thread(svc.mt5.health)
             if ok and not svc.settings.demo_mode and health.get("connected"):
                 svc.state.data_source = "mt5"
-            elif not svc.settings.demo_mode:
+                self.resume_auto_trade(announce=False)
+            elif not svc.settings.demo_mode or svc.state.auto_trade:
+                svc.state.fell_back = True
                 svc.state.banner = "MT5 unavailable: running in Demo mode. " + (health["issues"][0]["fix"] if health["issues"] else "")
         else:
             if not svc.settings.demo_mode:
@@ -162,7 +235,64 @@ class Orchestrator:
     async def stop(self) -> None:
         for t in self._tasks:
             t.cancel()
+        keep_awake(False)
         await asyncio.to_thread(self.svc.mt5.shutdown)
+
+    # ---------------------------------------------------------------- auto-trading
+    def _switch_to_mt5(self, execution: str) -> None:
+        svc = self.svc
+        changed = svc.state.data_source != "mt5" or svc.state.execution != execution
+        svc.state.data_source, svc.state.execution = "mt5", execution
+        svc.state.banner = None
+        svc.state.fell_back = False
+        if changed:
+            svc.state.last_seen_bar.clear()  # next MT5 cycle only seeds bars: never trade an old signal
+            svc.guardian_state.day_start_equity = svc.equity()
+            svc.hub.emit("mode", {"mode": svc.mode_label(), "data_source": "mt5", "execution": execution,
+                                  "auto_trade": svc.state.auto_trade})
+
+    def resume_auto_trade(self, announce: bool = True) -> bool:
+        """MT5 is healthy: use MT5 data, and MT5 orders when auto-trade is ON and allowed."""
+        svc = self.svc
+        if not svc.mt5.connected:
+            return False
+        if svc.state.auto_trade:
+            ok, why = svc.can_auto_trade()
+            if ok:
+                was = svc.state.execution
+                self._switch_to_mt5("mt5")
+                if announce and was != "mt5":
+                    svc.toast("success", "Auto-trading resumed",
+                              f"Watching {', '.join(svc.instruments())} on MT5. Orders will be placed when a setup passes AEGIS.")
+                return True
+            if svc.state.execution == "mt5":
+                svc.state.execution = "paper"  # e.g. a REAL account that was never unlocked logged in
+            self._switch_to_mt5("paper")
+            svc.state.banner = f"Auto-trade is ON but paused: {why}"
+            return False
+        if svc.state.data_source != "mt5" and (not svc.settings.demo_mode or svc.state.fell_back):
+            self._switch_to_mt5("paper")
+        return False
+
+    def set_auto_trade(self, enabled: bool) -> dict:
+        svc = self.svc
+        if enabled:
+            ok, why = svc.can_auto_trade()
+            if not ok:
+                return {"ok": False, "auto_trade": svc.state.auto_trade, "message": why}
+            svc.set_auto_trade(True)
+            self._switch_to_mt5("mt5")
+            svc.toast("success", "Auto-trading ON",
+                      f"Watching {', '.join(svc.instruments())} on MT5 ({svc.mt5.account_mode()} account). Trades are placed automatically.")
+        else:
+            svc.set_auto_trade(False)
+            if svc.state.execution == "mt5":
+                svc.state.execution = "paper"
+                svc.hub.emit("mode", {"mode": svc.mode_label(), "data_source": svc.state.data_source,
+                                      "execution": "paper", "auto_trade": False})
+            svc.toast("info", "Auto-trading OFF", "No new MT5 orders. Open positions keep their SL/TP on the broker.")
+        return {"ok": True, "auto_trade": svc.state.auto_trade, "mode": svc.mode_label(),
+                "data_source": svc.state.data_source, "execution": svc.state.execution}
 
     # ---------------------------------------------------------------- day handling
     def _reset_day(self, force: bool = False) -> None:
@@ -179,7 +309,7 @@ class Orchestrator:
     def write_review(self, day: str) -> str:
         svc = self.svc
         since = time.time() - 86400
-        text = build_daily_review(svc.db.decisions_since(since), svc.db.trades_since(since), svc.analyst.client, svc.settings.anthropic_model)
+        text = build_daily_review(svc.db.decisions_since(since), svc.db.trades_since(since), svc.analyst.client)
         svc.db.save_review(day, text)
         svc.hub.emit("review", {"day": day, "text": text})
         return text
@@ -188,7 +318,8 @@ class Orchestrator:
     def run_pipeline(self, instrument: str, pace: float = 0.0) -> CycleContext:
         """Run all seven agents in order for one instrument (blocking; call from a worker thread)."""
         svc = self.svc
-        ctx = CycleContext(instrument=instrument, cycle_id=uuid.uuid4().hex[:8], services=svc)
+        ctx = CycleContext(instrument=instrument, cycle_id=uuid.uuid4().hex[:8], services=svc,
+                           strategy=svc.strategy, bar_seconds=svc.bar_seconds())
         svc.hub.emit("cycle_start", {"instrument": instrument, "cycle_id": ctx.cycle_id})
         for agent in svc.agents:
             if ctx.halted and agent.name != "Chronicler":
@@ -273,12 +404,14 @@ class Orchestrator:
         if not svc.mt5.connected:
             svc.state.data_source = "demo"
             svc.state.execution = "paper"
+            svc.state.fell_back = True
             svc.state.banner = "MT5 disconnected: switched to Demo mode automatically."
             svc.toast("error", "MT5 disconnected", "Switched to Demo/Paper mode. Re-open MetaTrader 5 to reconnect.")
             return
         new: dict[str, dict] = {}
-        for inst in INSTRUMENTS:
-            bars = await asyncio.to_thread(svc.mt5.rates, inst, "M5", 3)
+        tf = svc.timeframe()  # M5 for the real strategy, M1 for the test scalper
+        for inst in svc.instruments():  # only symbols this broker offers
+            bars = await asyncio.to_thread(svc.mt5.rates, inst, tf, 3)
             if not bars:
                 continue
             last = bars[-1]
@@ -291,14 +424,26 @@ class Orchestrator:
                 self._handle_paper_events(inst, svc.paper.on_candle(inst, candle))
         if new:
             self.broadcast_market(new)
+            # An old bar seen right after (re)connect is scanned but vetoed by AEGIS's "Fresh bar" check.
             for inst in new:
                 await asyncio.to_thread(self.run_pipeline, inst, 0.0)
             svc.state.cycles += 1
 
     async def _mt5_health_loop(self) -> None:
         svc = self.svc
+        last_tick = time.time()
         while True:
             try:
+                # runs on the event-loop thread, which lives as long as the app: hold the no-sleep request here
+                keep_awake(svc.state.auto_trade)
+                gap = time.time() - last_tick
+                last_tick = time.time()
+                if gap > 90:  # this loop runs every 10s: a long gap means Windows slept / the PC was suspended
+                    mins = int(gap // 60)
+                    log.warning("Desk was offline for %d min (PC asleep?): no scans in that time", mins)
+                    svc.toast("warning", "PC was asleep",
+                              f"The desk was offline for {mins} min, so no candles were scanned and no trades could be taken. "
+                              "Keep the PC awake (and the lid open) while auto-trading.")
                 h = await asyncio.to_thread(svc.mt5.health)
                 ok = bool(h.get("connected")) and not h["issues"]
                 if self._mt5_was_ok is not None and ok != self._mt5_was_ok and svc.mt5.available:
@@ -307,27 +452,54 @@ class Orchestrator:
                     elif h["issues"]:
                         svc.toast("error", "MT5 check failed", h["issues"][0]["fix"])
                 self._mt5_was_ok = ok
-                svc.hub.emit("mt5_status", {**h, "mode": svc.mode_label()})
+                # MT5 came back (or was fixed): return to MT5 data, and to MT5 orders if auto-trade is ON
+                if h.get("connected") and svc.mt5.connected and (
+                        svc.state.fell_back or (svc.state.auto_trade and svc.state.execution != "mt5")):
+                    self.resume_auto_trade()
+                svc.hub.emit("mt5_status", {**h, "mode": svc.mode_label(), "auto_trade": svc.state.auto_trade})
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001
                 log.exception("mt5 health loop error")
             await asyncio.sleep(10)
 
+    def record_closed_mt5_trades(self) -> int:
+        """Journal QUANT PILOT MT5 positions that closed (SL/TP/manual/kill switch) since the last scan."""
+        svc = self.svc
+        done = set(svc.db.kv_get("mt5_recorded_positions", []) or [])
+        fresh = [t for t in svc.mt5.closed_trades(days=7) if t["id"] not in done]
+        for t in fresh:
+            svc.db.record_trade(t)
+            done.add(t["id"])
+            svc.hub.emit("position_event", {"instrument": t["instrument"], "type": "mt5_closed", "position": t})
+            if time.time() - t["closed_at"] < 600:  # don't toast history found on first connect
+                svc.toast("success" if t["realized_pnl"] > 0 else "error", f"MT5 trade closed · {t['close_reason']}",
+                          f"{t['instrument']} {t['direction']} #{t['ticket']} · P/L ${t['realized_pnl']:,.2f}")
+        if fresh:
+            svc.db.kv_set("mt5_recorded_positions", sorted(done))
+        return len(fresh)
+
     async def _mt5_sync_loop(self) -> None:
         svc = self.svc
+        last_closed_scan = 0.0
         while True:
             try:
                 if svc.mt5.connected:
-                    if svc.state.execution == "mt5":
-                        events = await asyncio.to_thread(svc.mt5.manage_positions)
-                        for ev in events:
-                            svc.toast("success" if ev["type"] == "tp1" else "info",
-                                      "TP1 · 50% closed on MT5" if ev["type"] == "tp1" else "MT5 stop moved to break-even",
-                                      f"Ticket #{ev['ticket']}")
+                    # manage our positions even when auto-trade is OFF: they still need BE / partial / trailing
+                    events = await asyncio.to_thread(svc.mt5.manage_positions)
+                    titles = {"tp1": "TP1 · 50% closed on MT5", "be": "MT5 stop moved to break-even",
+                              "tp1_nosplit": "TP1 reached · stop moved to break-even (min lot, no partial)",
+                              "test_timeout": "Test trade closed at max hold time"}
+                    for ev in events:
+                        extra = f" · P/L ${ev['profit']:,.2f}" if ev["type"] == "test_timeout" else ""
+                        svc.toast("success" if ev["type"].startswith("tp1") else "info", titles.get(ev["type"], "MT5 update"),
+                                  f"Ticket #{ev['ticket']}{extra}")
                     snap = await asyncio.to_thread(svc.mt5.sync)
                     svc.state.mt5_sync = snap
                     svc.hub.emit("mt5_sync", snap)
+                    if time.time() - last_closed_scan > 10:
+                        last_closed_scan = time.time()
+                        await asyncio.to_thread(self.record_closed_mt5_trades)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001

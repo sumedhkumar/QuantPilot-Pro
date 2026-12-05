@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from "framer-motion";
-import { lazy, Suspense, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useMemo, useState } from "react";
 import { useStore } from "../store/useStore";
 import { AGENTS, type AgentName, type AgentResult } from "../lib/types";
 import { weakGpu } from "../lib/format";
@@ -46,6 +46,7 @@ function Constellation2D() {
 function AgentPanel({ name }: { name: AgentName }) {
   const live = useStore((s) => s.agents[name]);
   const beginner = useStore((s) => s.beginner);
+  const timeframe = useStore((s) => s.timeframe);
   const set = useStore((s) => s.set);
   const spec = AGENTS.find((a) => a.name === name)!;
   const last = live.last;
@@ -73,7 +74,7 @@ function AgentPanel({ name }: { name: AgentName }) {
         <div>
           <div className="label mb-1.5">Live reasoning {last?.instrument ? `· ${last.instrument}` : ""}</div>
           <div className="rounded-xl border border-white/[0.07] bg-black/30 p-3 text-[13px] leading-relaxed text-slate-100">
-            {last?.summary ?? "Waiting for the next 5M candle close…"}
+            {last?.summary ?? `Waiting for the next ${timeframe === "M1" ? "1-minute" : "5-minute"} candle close…`}
           </div>
         </div>
         {!beginner && last && (
@@ -121,26 +122,35 @@ function Ticker() {
   );
 }
 
-export function ConstellationView() {
+export function ConstellationView({ active = true }: { active?: boolean }) {
   const selected = useStore((s) => s.selectedAgent);
   const force2D = useStore((s) => s.force2D);
   const [weak] = useState(() => weakGpu());
-  const use2D = force2D || weak;
+  // bumped when the browser drops the WebGL context: remounts a fresh <Canvas> instead of leaving it blank
+  const [generation, setGeneration] = useState(0);
+  const [lostCount, setLostCount] = useState(0);
+  const use2D = force2D || weak || lostCount >= 3; // a GPU that keeps losing the context gets the 2D layout
+  const onContextLost = useCallback(() => {
+    setLostCount((n) => n + 1);
+    window.setTimeout(() => setGeneration((g) => g + 1), 300);
+  }, []);
   return (
     <div className="relative h-full overflow-hidden rounded-2xl border border-white/[0.06]" data-tour="constellation" data-testid="constellation">
       <div className="absolute inset-0">
         {use2D ? (
           <div className="flex h-full items-center justify-center p-6"><Constellation2D /></div>
         ) : (
-          <Suspense fallback={<div className="skeleton h-full w-full" />}><ConstellationScene /></Suspense>
+          <Suspense fallback={<div className="skeleton h-full w-full" />}>
+            <ConstellationScene key={generation} active={active} onContextLost={onContextLost} />
+          </Suspense>
         )}
       </div>
       <div className="pointer-events-none absolute left-4 top-4 z-10">
         <div className="font-display text-xl font-semibold text-white">Agent Constellation</div>
         <div className="mt-0.5 text-xs text-slate-400">Scout → Cartographer → Hunter → Analyst → Guardian → Executioner → Chronicler · click an orb to inspect {use2D ? "· 2D mode" : "· drag to orbit"}</div>
       </div>
-      <Ticker />
-      <AnimatePresence>{selected && <AgentPanel key={selected} name={selected} />}</AnimatePresence>
+      {active && <Ticker />}
+      <AnimatePresence>{active && selected && <AgentPanel key={selected} name={selected} />}</AnimatePresence>
     </div>
   );
 }

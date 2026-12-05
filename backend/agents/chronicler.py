@@ -28,8 +28,8 @@ class ChroniclerAgent(Agent):
                            data={"journal_id": row_id, "outcome": outcome})
 
 
-def build_daily_review(decisions: list[dict], trades: list[dict], client=None, model: str = "") -> str:
-    """AI end-of-day review. Uses Claude when available, otherwise a deterministic summary."""
+def build_daily_review(decisions: list[dict], trades: list[dict], client=None) -> str:
+    """AI end-of-day review. Uses the configured LLM (DeepSeek / Claude) when available, otherwise a deterministic summary."""
     taken = [d for d in decisions if d["outcome"] == "taken"]
     vetoed = [d for d in decisions if d["outcome"] == "vetoed"]
     skipped = [d for d in decisions if d["outcome"] == "skipped"]
@@ -46,15 +46,14 @@ def build_daily_review(decisions: list[dict], trades: list[dict], client=None, m
              f"{len(trades)} trades closed, {len(wins)} winners, net P/L ${pnl:,.2f}.")
     if client is not None:
         try:
-            resp = client.messages.create(
-                model=model, max_tokens=1024, output_config={"effort": "low"},
-                system="You are the Chronicler of an educational trading journal. Write a calm, factual end-of-day review "
-                       "in 4-6 sentences: what happened, what the risk guardian protected against, one process lesson. "
-                       "Never promise profits.",
-                messages=[{"role": "user", "content": f"Stats: {stats} Most common veto: {top_veto}. "
-                                                      f"Sample decisions: {[d.get('summary') for d in decisions[-8:]]}"}],
-            )
-            text = "".join(b.text for b in resp.content if b.type == "text").strip()
+            text = client.complete(
+                "You are the Chronicler of a trading journal. Write a calm, factual end-of-day review "
+                "in 4-6 sentences: what happened, what the risk guardian protected against, one process lesson. "
+                "Never promise profits.",
+                [{"role": "user", "content": f"Stats: {stats} Most common veto: {top_veto}. "
+                                             f"Sample decisions: {[d.get('summary') for d in decisions[-8:]]}"}],
+                max_tokens=1024,
+            ).strip()
             if text:
                 return text
         except Exception as exc:  # noqa: BLE001 - review falls back to deterministic text

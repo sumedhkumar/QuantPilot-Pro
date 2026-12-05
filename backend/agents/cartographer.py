@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from ..core.models import AgentResult, AgentStatus
+from ..core.scalper import TEST
 from ..core.strategy import map_liquidity
 from .base import Agent, CycleContext
 
@@ -11,6 +12,9 @@ class CartographerAgent(Agent):
     role = "Liquidity Mapper"
 
     def _run(self, ctx: CycleContext) -> AgentResult:
+        if ctx.strategy == TEST:
+            return AgentResult(agent=self.name, status=AgentStatus.SKIP,
+                               summary="Test strategy: no liquidity map needed (direction is random).")
         df5 = ctx.frames["5M"]
         # map from history that excludes the live sweep window so the sweep cannot redefine its own level
         hist = df5.iloc[-864:-(ctx.services.params.confirm_candles + 1)]

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from ..core.models import AgentResult, AgentStatus
+from ..core.scalper import TEST
 from .base import Agent, CycleContext
 
 
@@ -21,9 +22,11 @@ class ExecutionerAgent(Agent):
                 ctx.outcome = "error"
                 return AgentResult(agent=self.name, status=AgentStatus.ERROR,
                                    summary="MT5 not ready: order NOT sent. Check the MT5 status card for the fix.")
+            test = ctx.strategy == TEST
             res = svc.mt5.place_order(signal_id=setup.signal_id, instrument=ctx.instrument, direction=setup.direction,
                                       volume=ctx.volume, sl=plan.stop_loss, tp1=plan.take_profit_1, tp2=plan.take_profit_2,
-                                      cooldown_s=60.0)
+                                      cooldown_s=0.0 if test else 60.0,
+                                      extra_meta={"test": True, "max_hold_s": svc.scalper.max_hold_s} if test else None)
             ctx.execution = {"venue": "mt5", **res.to_dict()}
             if not res.ok:
                 ctx.outcome = "vetoed" if res.duplicate else "error"

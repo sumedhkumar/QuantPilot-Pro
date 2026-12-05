@@ -12,7 +12,8 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-load_dotenv(ROOT_DIR / ".env")
+ENV_PATH = ROOT_DIR / ".env"
+load_dotenv(ENV_PATH)
 
 
 def _bool(name: str, default: bool) -> bool:
@@ -41,7 +42,12 @@ class Settings:
     """Immutable process settings. Runtime-editable rules live in core.risk.RiskRules."""
 
     demo_mode: bool = field(default_factory=lambda: _bool("DEMO_MODE", True))
-    anthropic_api_key: str = field(default_factory=lambda: os.getenv("ANTHROPIC_API_KEY", "").strip())
+    # AI judge: auto picks DeepSeek if its key is set, else Anthropic, else the rule-based judge.
+    ai_provider: str = field(default_factory=lambda: os.getenv("AI_PROVIDER", "auto").strip().lower())
+    deepseek_api_key: str = field(default_factory=lambda: os.getenv("DEEPSEEK_API_KEY", "").strip(), repr=False)
+    deepseek_model: str = field(default_factory=lambda: os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip())
+    deepseek_base_url: str = field(default_factory=lambda: os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com").strip().rstrip("/"))
+    anthropic_api_key: str = field(default_factory=lambda: os.getenv("ANTHROPIC_API_KEY", "").strip(), repr=False)
     anthropic_model: str = field(default_factory=lambda: os.getenv("ANTHROPIC_MODEL", "claude-sonnet-5-5").strip())
     analyst_timeout_s: float = field(default_factory=lambda: _float("ANALYST_TIMEOUT_S", 30.0))
 
@@ -61,8 +67,9 @@ class Settings:
 
     def __repr__(self) -> str:  # never leak secrets
         return (
-            f"Settings(demo_mode={self.demo_mode}, model={self.anthropic_model}, "
-            f"mt5_mode={self.mt5_mode}, mt5_server={self.mt5_server!r}, api_key_set={bool(self.anthropic_api_key)})"
+            f"Settings(demo_mode={self.demo_mode}, ai_provider={self.ai_provider}, "
+            f"deepseek_key_set={bool(self.deepseek_api_key)}, anthropic_key_set={bool(self.anthropic_api_key)}, "
+            f"mt5_mode={self.mt5_mode}, mt5_server={self.mt5_server!r})"
         )
 
 

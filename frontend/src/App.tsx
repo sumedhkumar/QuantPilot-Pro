@@ -29,10 +29,12 @@ function Banner() {
   const banner = useStore((s) => s.banner);
   const dataSource = useStore((s) => s.dataSource);
   const analyst = useStore((s) => s.analystMode);
+  const provider = useStore((s) => s.aiProvider);
   const wsConnected = useStore((s) => s.wsConnected);
+  const judge = analyst === "mock" ? " · AI judge: rule-based (add DEEPSEEK_API_KEY to .env for AI)" : ` · AI judge: ${provider}`;
   const text = !wsConnected
     ? "Connecting to the QUANT PILOT backend…"
-    : banner ?? (dataSource === "demo" ? `DEMO MODE · synthetic XAUUSD/BTCUSD replay with planted sweeps · paper trading${analyst === "mock" ? " · Analyst: rule-based (add ANTHROPIC_API_KEY for Claude)" : " · Analyst: Claude"}` : null);
+    : banner ?? (dataSource === "demo" ? `DEMO MODE · synthetic XAUUSD/BTCUSD replay · paper trading · log in to MT5 in Settings for live charts${judge}` : null);
   if (!text) return null;
   return (
     <div className={`flex h-7 items-center justify-center gap-2 border-b text-[11.5px] ${banner || !wsConnected ? "border-warn/30 bg-warn/10 text-amber-100" : "border-cyan-neon/15 bg-cyan-500/[0.06] text-cyan-100/90"}`}>
@@ -44,7 +46,7 @@ function Banner() {
 
 function View({ id }: { id: ViewId }) {
   switch (id) {
-    case "constellation": return <ConstellationView />;
+    case "constellation": return null; // rendered once, persistently, in Desk
     case "chart": return <ChartView />;
     case "signals": return <SignalsView />;
     case "backtest": return <BacktestView />;
@@ -68,13 +70,22 @@ function Desk() {
       <Banner />
       <main className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-y-auto p-3 pb-[112px] xl:grid-cols-[minmax(0,1fr)_400px] xl:overflow-hidden">
         <section className="relative min-h-[560px] xl:min-h-0">
+          {/* The 3D Constellation stays mounted for the whole session and is only hidden + paused on other tabs.
+              Unmounting it destroyed its WebGL context on every tab switch; coming back then could show an empty
+              scene when the browser refused or lost the new context. */}
+          <div aria-hidden={view !== "constellation"}
+            className={`absolute inset-0 transition-opacity duration-300 ${view === "constellation" ? "z-[1] opacity-100" : "pointer-events-none invisible z-0 opacity-0"}`}>
+            <ErrorBoundary label="the constellation view"><ConstellationView active={view === "constellation"} /></ErrorBoundary>
+          </div>
           <AnimatePresence mode="wait">
-            <motion.div key={view} className="h-full" initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -10 }}
-              transition={{ type: "spring", stiffness: 260, damping: 28 }}>
-              <ErrorBoundary label={`the ${view} view`}>
-                <Suspense fallback={<div className="skeleton h-full rounded-2xl" />}><View id={view} /></Suspense>
-              </ErrorBoundary>
-            </motion.div>
+            {view !== "constellation" && (
+              <motion.div key={view} className="relative z-[2] h-full" initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -10 }}
+                transition={{ type: "spring", stiffness: 260, damping: 28 }}>
+                <ErrorBoundary label={`the ${view} view`}>
+                  <Suspense fallback={<div className="skeleton h-full rounded-2xl" />}><View id={view} /></Suspense>
+                </ErrorBoundary>
+              </motion.div>
+            )}
           </AnimatePresence>
         </section>
         <aside ref={rail} className="min-h-0 overflow-y-auto pr-0.5">

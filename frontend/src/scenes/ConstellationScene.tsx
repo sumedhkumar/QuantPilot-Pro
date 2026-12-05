@@ -197,10 +197,20 @@ function CameraRig({ controls }: { controls: React.MutableRefObject<OrbitControl
   return null;
 }
 
-export default function ConstellationScene() {
+export default function ConstellationScene({ active = true, onContextLost }: { active?: boolean; onContextLost?: () => void }) {
   const controls = useRef<OrbitControlsImpl | null>(null);
+  const cleanup = useRef<(() => void) | null>(null);
+  useEffect(() => () => cleanup.current?.(), []);
   return (
+    // frameloop "never" while another tab is shown: the scene stays alive (no new WebGL context) but costs no GPU
     <Canvas dpr={[1, 2]} camera={{ position: [0, 3.2, 14.5], fov: 50 }} gl={{ antialias: true, powerPreference: "high-performance" }}
+      frameloop={active ? "always" : "never"}
+      onCreated={({ gl }) => {
+        const el = gl.domElement;
+        const lost = (e: Event) => { e.preventDefault(); onContextLost?.(); };
+        el.addEventListener("webglcontextlost", lost);
+        cleanup.current = () => el.removeEventListener("webglcontextlost", lost);
+      }}
       onPointerMissed={() => useStore.getState().set({ selectedAgent: null })}>
       <color attach="background" args={["#04050d"]} />
       <fog attach="fog" args={["#04050d", 14, 34]} />

@@ -1,6 +1,6 @@
-"""Analyst: Claude reviews the Hunter's candidate and returns strict JSON (validated by Pydantic).
+"""Analyst: an LLM (DeepSeek or Claude) reviews the Hunter's candidate and returns strict JSON (validated by Pydantic).
 
-Claude may only refine or reject the candidate. It can never invent prices: the
+The AI judge may only refine or reject the candidate. It can never invent prices: the
 entry and stop are pinned to the Hunter's numbers and targets are clamped to the
 candidate's range. Without an API key a deterministic rule-based mock is used.
 """
@@ -13,7 +13,9 @@ from typing import Optional
 
 from pydantic import ValidationError
 
+from ..core.llm import LLMClient, LLMRateLimit, LLMRefused, LLMTimeout, LLMUnavailable
 from ..core.models import AgentResult, AgentStatus, AnalystDecision, Setup, SweepDetails, TradePlan
+from ..core.scalper import TEST, scalper_decision
 from .base import Agent, CycleContext
 
 log = logging.getLogger("quantpilot.analyst")
@@ -122,19 +124,20 @@ def clamp_to_candidate(decision: AnalystDecision, setup: Setup) -> tuple[Analyst
 
 class AnalystAgent(Agent):
     name = "Analyst"
-    role = "Claude"
+    role = "AI judge"
 
-    def __init__(self, api_key: str, model: str, timeout_s: float = 30.0) -> None:
-        self.model = model
-        self.client = None
-        if api_key:
-            import anthropic
-
-            self.client = anthropic.Anthropic(api_key=api_key, timeout=timeout_s, max_retries=1)
+    def __init__(self, client: Optional[LLMClient] = None) -> None:
+        self.client = client
+        self.model = getattr(client, "model", "rules")
+        self.role = f"AI judge ({client.label})" if client else "Rule-based judge"
 
     @property
     def mode(self) -> str:
-        return "claude" if self.client else "mock"
+        return self.client.mode if self.client else "mock"
+
+    @property
+    def label(self) -> str:
+        return self.client.label if self.client else "Rules"
 
     def _prompt(self, ctx: CycleContext, setup: Setup) -> str:
         df = ctx.frames["5M"].tail(12)
@@ -148,24 +151,22 @@ class AnalystAgent(Agent):
                         "last_12_5m_candles_t_o_h_l_c": recent},
         })
 
-    def _ask_claude(self, user: str) -> AnalystDecision:
+    def _ask_llm(self, user: str) -> AnalystDecision:
+        assert self.client is not None
         messages: list[dict] = [{"role": "user", "content": user}]
         last_err = ""
         for attempt in range(2):  # one retry on invalid JSON
-            resp = self.client.messages.create(  # type: ignore[union-attr]
-                model=self.model, max_tokens=2048, system=SYSTEM_PROMPT, messages=messages,
-                output_config={"effort": "low"},
-            )
-            if resp.stop_reason == "refusal":
-                raise ValueError("model declined")
-            text = "".join(b.text for b in resp.content if b.type == "text")
+            try:
+                text = self.client.complete(SYSTEM_PROMPT, messages, max_tokens=2048, json_mode=True)
+            except LLMRefused as exc:
+                raise ValueError("model declined") from exc
             try:
                 return AnalystDecision.model_validate_json(_extract_json(text))
             except (ValidationError, ValueError) as exc:
                 last_err = str(exc)[:400]
                 log.warning("Analyst JSON invalid (attempt %d): %s", attempt + 1, last_err)
                 messages = messages + [
-                    {"role": "assistant", "content": [{"type": "text", "text": text or "{}"}]},
+                    {"role": "assistant", "content": text or "{}"},
                     {"role": "user", "content": f"That was not valid against the schema: {last_err}. Reply with the corrected JSON object only."},
                 ]
         raise ValueError(f"invalid JSON after retry: {last_err}")
@@ -173,32 +174,35 @@ class AnalystAgent(Agent):
     def _run(self, ctx: CycleContext) -> AgentResult:
         setup = ctx.setup
         assert setup is not None
-        source = "rule-based mock"
+        if getattr(ctx, "strategy", "") == TEST:
+            ctx.decision = scalper_decision(setup)
+            return AgentResult(agent=self.name, status=AgentStatus.OK, confidence=1.0,
+                               summary=f"TEST strategy: AI judge skipped (random trade). {setup.direction} accepted.",
+                               data={"decision": ctx.decision.model_dump(), "source": "test strategy", "notes": []})
+        source = "rule-based"
         notes: list[str] = []
         if self.client:
-            import anthropic
-
+            name = self.client.label
             try:
-                decision = self._ask_claude(self._prompt(ctx, setup))
-                source = "Claude"
+                decision = self._ask_llm(self._prompt(ctx, setup))
+                source = name
             except ValueError as exc:
                 decision = mock_decision(setup)
                 decision.bias = "NO_TRADE"
-                decision.reasoning = f"Claude response could not be validated ({exc}); defaulting to NO_TRADE."
-                source = "Claude (invalid)"
-            except anthropic.RateLimitError:
+                decision.reasoning = f"{name} response could not be validated ({exc}); defaulting to NO_TRADE."
+                source = f"{name} (invalid)"
+            except LLMRateLimit:
                 decision = mock_decision(setup)
                 source = "rule-based fallback"
-                ctx.services.toast("warning", "Claude rate-limited", "The Analyst used rule-based scoring for this setup.")
-            except anthropic.APITimeoutError:
+                ctx.services.toast("warning", f"{name} rate-limited", "The Analyst used rule-based scoring for this setup.")
+            except LLMTimeout:
                 decision = mock_decision(setup)
                 source = "rule-based fallback"
-                ctx.services.toast("warning", "Claude timed out", "The Analyst used rule-based scoring for this setup.")
-            except (anthropic.APIConnectionError, anthropic.APIStatusError) as exc:
+                ctx.services.toast("warning", f"{name} timed out", "The Analyst used rule-based scoring for this setup.")
+            except LLMUnavailable as exc:
                 decision = mock_decision(setup)
                 source = "rule-based fallback"
-                code = getattr(exc, "status_code", "network")
-                ctx.services.toast("warning", "Claude unavailable", f"API error ({code}). Rule-based scoring used.")
+                ctx.services.toast("warning", f"{name} unavailable", f"API error ({exc.status}). Rule-based scoring used.")
         else:
             decision = mock_decision(setup)
         decision, notes = clamp_to_candidate(decision, setup)

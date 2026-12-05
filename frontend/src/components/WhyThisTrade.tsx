@@ -27,6 +27,7 @@ export function WhyThisTrade({ compact = false }: { compact?: boolean }) {
   const cycle = useStore((s) => s.lastCycle[s.instrument]);
   const params = useStore((s) => s.params);
   const analystMode = useStore((s) => s.analystMode);
+  const aiProvider = useStore((s) => s.aiProvider);
   const beginner = useStore((s) => s.beginner);
 
   if (!cycle?.setup) {
@@ -73,7 +74,7 @@ export function WhyThisTrade({ compact = false }: { compact?: boolean }) {
             <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.8 }}
               className="mt-3 rounded-xl border border-violet-neon/25 bg-violet-500/[0.07] p-3">
               <div className="mb-1 flex items-center gap-2 text-[10px] uppercase tracking-widest text-violet-300">
-                <span>◆ Analyst · {analystMode === "claude" ? "Claude" : "rule-based"}</span>
+                <span>◆ Analyst · {analystMode === "mock" ? "rule-based" : aiProvider}</span>
               </div>
               <p className="text-[12.5px] leading-relaxed text-slate-200">{d.reasoning}</p>
               {!beginner && (

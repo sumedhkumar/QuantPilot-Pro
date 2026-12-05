@@ -30,6 +30,8 @@ class RiskRules:
     cooldown_minutes: int = 30
     news_filter: bool = True
     news_hours_utc: list[int] = field(default_factory=list)
+    max_entry_drift_r: float = 0.3  # live price may be at most this many R away from the planned entry
+    max_bar_age_s: int = 360  # live data: the confirmation bar must have closed within this many seconds
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -56,6 +58,10 @@ class RiskRules:
             errs.append("Spread limits must be positive.")
         if int(merged["cooldown_minutes"]) < 0:
             errs.append("Cooldown cannot be negative.")
+        if not 0.05 <= float(merged["max_entry_drift_r"]) <= 1.0:
+            errs.append("Max entry drift must be between 0.05R and 1R.")
+        if not 60 <= int(merged["max_bar_age_s"]) <= 3600:
+            errs.append("Max bar age must be between 60 and 3600 seconds.")
         return errs
 
     def update(self, values: dict) -> list[str]:
@@ -125,6 +131,40 @@ class GuardianState:
     processed_ids: set[str] = field(default_factory=set)
 
 
+def evaluate_scalper(
+    rules: RiskRules,
+    state: GuardianState,
+    *,
+    instrument: str,
+    spread_points: float,
+    equity: float,
+    open_trades: int,
+    symbol_has_open_test_trade: bool,
+    account_mode: Optional[str],
+    bar_age_s: Optional[float],
+    bar_seconds: int,
+    volume: float,
+) -> list[Check]:
+    """Guardrails for the random TEST scalper. It is a demonstration, so it may only ever trade a DEMO account
+    (or the paper engine), with a tiny fixed lot, one trade per symbol at a time."""
+    checks = [Check("Kill switch", not state.kill_switch, "Kill switch engaged: no new orders." if state.kill_switch else "Off")]
+    demo_ok = account_mode in (None, "DEMO")
+    checks.append(Check("Demo account only", demo_ok, f"{account_mode or 'paper'} account" if demo_ok else
+                        f"{account_mode} account: the random test strategy never trades real money"))
+    limit = rules.spread_limit_xau_points if instrument == "XAUUSD" else rules.spread_limit_btc_points
+    checks.append(Check("Spread", spread_points <= limit, f"{spread_points:.0f} pts (limit {limit:.0f})"))
+    dd = max(0.0, (state.day_start_equity - equity) / state.day_start_equity * 100) if state.day_start_equity > 0 else 0.0
+    checks.append(Check("Daily drawdown", dd < rules.daily_drawdown_kill_pct, f"{dd:.2f}% today (kill at {rules.daily_drawdown_kill_pct}%)"))
+    checks.append(Check("One test trade per symbol", not symbol_has_open_test_trade,
+                        "A test trade on this symbol is still open" if symbol_has_open_test_trade else "None open"))
+    checks.append(Check("Max open trades", open_trades < rules.max_open_trades, f"{open_trades} open (max {rules.max_open_trades})"))
+    if bar_age_s is not None:
+        max_age = bar_seconds + 45
+        checks.append(Check("Fresh bar", bar_age_s <= max_age, f"Bar closed {bar_age_s:.0f}s ago (max {max_age}s)"))
+    checks.append(Check("Position size", volume > 0, f"{volume} lots (fixed test size)" if volume > 0 else "No valid lot size"))
+    return checks
+
+
 def evaluate(
     rules: RiskRules,
     state: GuardianState,
@@ -147,8 +187,15 @@ def evaluate(
     tick_value: Optional[float] = None,
     tick_size: Optional[float] = None,
     now: Optional[float] = None,
+    live_price: Optional[float] = None,
+    bar_age_s: Optional[float] = None,
 ) -> tuple[list[Check], float, float]:
-    """Run every AEGIS check. Returns (checks, volume, risk_amount). Approved iff all checks pass."""
+    """Run every AEGIS check. Returns (checks, volume, risk_amount). Approved iff all checks pass.
+
+    ``live_price`` (the price a market order would fill at: ask for LONG, bid for SHORT) and ``bar_age_s``
+    (seconds since the confirmation bar closed) are passed on live data. They add the fresh-bar and
+    price-drift checks, and the lot size is computed from the live price to the stop.
+    """
     now = now or time.time()
     spec = spec or SPECS[instrument]
     checks: list[Check] = []
@@ -189,8 +236,34 @@ def evaluate(
     cooling = last is not None and (now - last) < rules.cooldown_minutes * 60
     checks.append(Check("Duplicate / cooldown", not dup and not cooling, "Duplicate signal" if dup else ("Level on cooldown" if cooling else "Fresh signal")))
 
+    if bar_age_s is not None:
+        fresh = bar_age_s <= rules.max_bar_age_s
+        checks.append(Check("Fresh bar", fresh, f"Signal bar closed {bar_age_s:.0f}s ago (max {rules.max_bar_age_s}s)"
+                            if fresh else f"Signal is stale: bar closed {bar_age_s:.0f}s ago (max {rules.max_bar_age_s}s)"))
+
+    size_entry = entry
+    if live_price is not None and risk > 0:
+        long_ = direction == "LONG"
+        drift_r = ((live_price - entry) if long_ else (entry - live_price)) / risk  # >0 = price ran in our favour
+        live_risk = (live_price - stop) if long_ else (stop - live_price)
+        live_rr = (((tp1 - live_price) if long_ else (live_price - tp1)) / live_risk) if live_risk > 0 else 0.0
+        # A fill slightly better than the signal close shrinks RR a little; tolerate it in proportion to
+        # the allowed drift, but never let the real trade degrade further than that.
+        live_min_rr = rules.min_rr * (1 - rules.max_entry_drift_r)
+        if live_risk <= 0:
+            ok, detail = False, f"Live price {live_price} is already beyond the stop {stop}"
+        elif abs(drift_r) > rules.max_entry_drift_r:
+            ok, detail = False, f"Live price {live_price} is {drift_r:+.2f}R from entry {entry} (max ±{rules.max_entry_drift_r:g}R)"
+        elif live_rr + 1e-9 < live_min_rr:
+            ok, detail = False, f"At live price {live_price} RR to TP1 falls to 1:{live_rr:.2f} (min 1:{live_min_rr:.2f})"
+        else:
+            ok, detail = True, f"Live {live_price} ({drift_r:+.2f}R from entry, RR 1:{live_rr:.2f})"
+        checks.append(Check("Price drift", ok, detail))
+        if live_risk > 0:
+            size_entry = live_price
+
     risk_pct = min(rules.risk_per_trade_pct, rules.max_risk_per_trade_pct)
-    vol, risk_amt = lot_size(equity, risk_pct, entry, stop, spec, tick_value, tick_size)
+    vol, risk_amt = lot_size(equity, risk_pct, size_entry, stop, spec, tick_value, tick_size)
     checks.append(Check("Position size", vol > 0, f"{vol} lots risking ${risk_amt:,.2f} ({risk_pct}%)" if vol > 0 else "Stop too wide for minimum lot at this risk"))
     if vol > 0 and equity > 0 and risk_amt / equity * 100 > rules.max_risk_per_trade_pct + 1e-6:
         checks[-1] = Check("Position size", False, f"Minimum lot risks {risk_amt / equity * 100:.2f}% (> {rules.max_risk_per_trade_pct}%)")

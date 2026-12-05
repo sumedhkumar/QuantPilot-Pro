@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import type {
   AgentName, AgentResult, Candle, CycleSummary, Instrument, Kpis, Mt5Deal, Mt5Health, Mt5LogRow, Mt5Position,
-  PaperPosition, Params, Rules, SessionInfo, Toast, ViewId,
+  PaperPosition, Params, Rules, ScalperParams, SessionInfo, Toast, ViewId,
 } from "../lib/types";
 import { safeStorage } from "../config/social";
 
@@ -39,7 +39,14 @@ interface State {
   execution: string;
   banner: string | null;
   analystMode: string;
+  aiProvider: string;
   model: string;
+  autoTrade: boolean;
+  enabledInstruments: string[];
+  strategy: string;
+  strategies: Record<string, string>;
+  scalper: ScalperParams | null;
+  timeframe: string;
   kpis: Kpis | null;
   positions: (PaperPosition | Mt5Position)[];
   equity: { time: number; equity: number }[];
@@ -96,7 +103,14 @@ export const useStore = create<State>((set, get) => ({
   execution: "paper",
   banner: null,
   analystMode: "mock",
+  aiProvider: "Rules",
   model: "",
+  autoTrade: false,
+  enabledInstruments: ["XAUUSD", "BTCUSD"],
+  strategy: "liquidity_sweep",
+  strategies: {},
+  scalper: null,
+  timeframe: "M5",
   kpis: null,
   positions: [],
   equity: [],

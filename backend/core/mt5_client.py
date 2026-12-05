@@ -52,6 +52,14 @@ RETCODE_TEXT: dict[int, str] = {
 }
 OK_SEND = {10008, 10009, 10010}
 
+# MT5 rejects order comments longer than 29 characters with 'Invalid "comment" argument' (order_check -> None);
+# some brokers truncate further, so stay well inside the limit.
+MAX_COMMENT = 26
+
+
+def _comment(text: str) -> str:
+    return text[:MAX_COMMENT]
+
 
 def retcode_message(code: Optional[int]) -> str:
     if code is None:
@@ -99,7 +107,6 @@ class MT5Bridge:
         self.deviation = deviation
         self.mt5 = mt5_module if mt5_module is not None else _load_mt5()
         self.allow_live_env = allow_live_env
-        self.live_unlocked = False
         self.on_event = on_event or (lambda kind, payload: None)
         self._lock = threading.RLock()
         self.connected = False
@@ -108,6 +115,51 @@ class MT5Bridge:
         self.symbol_map: dict[str, str] = {**self.DEFAULT_MAP, **(db.kv_get("mt5_symbol_map", {}) or {})}
         self.meta: dict[str, dict] = db.kv_get("mt5_position_meta", {}) or {}
         self._last_order_ts: dict[str, float] = {}
+        # broker server clock minus UTC, in seconds (MT5 stamps bars/ticks/deals in server time)
+        self.server_offset_s: int = 0
+        self.server_offset_trusted = False
+
+    # ================================================================ credentials / live gate
+    def set_credentials(self, login: int, password: str, server: str, path: str = "") -> None:
+        """Switch to another MT5 account at runtime (the next ``connect`` logs in with it)."""
+        with self._lock:
+            self._login, self._password, self._server = int(login), password, server.strip()
+            if path:
+                self._path = path.strip().strip('"')
+
+    @property
+    def configured_login(self) -> int:
+        return int(self._login or 0)
+
+    @property
+    def configured_server(self) -> str:
+        return self._server
+
+    @property
+    def configured_path(self) -> str:
+        return self._path
+
+    def current_login(self) -> Optional[int]:
+        acc = self.last_health.get("account") or {}
+        return int(acc["login"]) if acc.get("login") else None
+
+    @property
+    def live_unlocked(self) -> bool:
+        """Real-money orders allowed: MT5_MODE=live AND the phrase was confirmed once for this account login."""
+        login = self.current_login()
+        if not self.allow_live_env or login is None:
+            return False
+        return str(login) in (self.db.kv_get("live_unlocked_logins", []) or [])
+
+    def unlock_live(self, enable: bool = True) -> bool:
+        """Persist (or revoke) the real-money unlock for the account currently logged in."""
+        login = self.current_login()
+        if login is None:
+            return False
+        logins = set(self.db.kv_get("live_unlocked_logins", []) or [])
+        (logins.add if enable else logins.discard)(str(login))
+        self.db.kv_set("live_unlocked_logins", sorted(logins))
+        return True
 
     # ================================================================ connection / health
     @property
@@ -127,8 +179,16 @@ class MT5Bridge:
         with self._lock:
             # 1) attach to the terminal
             ok = bool(self.mt5.initialize(path=self._path) if self._path else self.mt5.initialize())
-            self.connected = ok
             self.login_error = ""
+            if not ok and self._login and self._password and self._server:
+                # The terminal can refuse a plain attach when its last saved account fails authorization
+                # ("-6 Authorization failed"). Attaching with the configured credentials logs it in directly.
+                log.info("MT5 plain initialize failed (%s); retrying with the configured account", self._safe_error())
+                creds = {"login": int(self._login), "password": self._password, "server": self._server, "timeout": 60000}
+                ok = bool(self.mt5.initialize(path=self._path, **creds) if self._path else self.mt5.initialize(**creds))
+                if not ok:
+                    self.login_error = self._safe_error()
+            self.connected = ok
             if not ok:
                 log.warning("MT5 initialize failed: %s", self._safe_error())
                 return False
@@ -141,7 +201,46 @@ class MT5Bridge:
                         log.warning("MT5 login to configured account failed: %s", self.login_error)
             acc = self.mt5.account_info()
             log.info("MT5 connected (account=%s server=%s)", getattr(acc, "login", "?"), getattr(acc, "server", "?"))
+            self.auto_map_symbols()
+            self.refresh_server_offset()
             return True
+
+    # ================================================================ broker clock
+    def refresh_server_offset(self) -> int:
+        """Estimate broker-server-time minus UTC from the freshest tick (rounded to 15 min).
+
+        MT5 stamps ticks, bars and deals in the broker's server time (often UTC+2/UTC+3). A live tick is at
+        most a few seconds old, so its distance from the real UTC clock is the offset plus a small residual;
+        a residual above 2 minutes (stale tick, closed market) means the estimate is not trusted and the
+        last trusted value (persisted per server) is kept.
+        """
+        if not self.connected:
+            return self.server_offset_s
+        now = time.time()
+        best: Optional[int] = None
+        with self._lock:
+            for sym in self.symbol_map.values():
+                tick = self.mt5.symbol_info_tick(sym)
+                t = int(getattr(tick, "time", 0) or 0)
+                if t and (best is None or t > best):
+                    best = t
+        server = (self.last_health.get("account") or {}).get("server") or self._server or "default"
+        stored = self.db.kv_get("mt5_server_offsets", {}) or {}
+        if best is not None:
+            raw = best - now
+            rounded = int(round(raw / 900.0) * 900)
+            if abs(raw - rounded) <= 120 and -14 * 3600 <= rounded <= 14 * 3600:
+                self.server_offset_s, self.server_offset_trusted = rounded, True
+                if stored.get(server) != rounded:
+                    stored[server] = rounded
+                    self.db.kv_set("mt5_server_offsets", stored)
+                return rounded
+        if server in stored:
+            self.server_offset_s, self.server_offset_trusted = int(stored[server]), True
+        return self.server_offset_s
+
+    def to_utc(self, server_ts: float) -> int:
+        return int(server_ts) - self.server_offset_s
 
     @property
     def account_mismatch(self) -> bool:
@@ -169,8 +268,9 @@ class MT5Bridge:
         """Full readiness report with human-readable fixes for every failed check."""
         issues: list[dict] = []
         out: dict[str, Any] = {"available": self.available, "connected": False, "issues": issues, "checked_at": time.time(),
-                               "symbol_map": self.symbol_map, "live_unlocked": self.live_unlocked,
-                               "allow_live_env": self.allow_live_env}
+                               "symbol_map": self.symbol_map, "live_unlocked": False,
+                               "allow_live_env": self.allow_live_env,
+                               "configured": {"login": self.configured_login or None, "server": self._server, "path": self._path}}
         if not self.available:
             issues.append({"code": "unavailable", "message": self.unavailable_reason(), "fix": self.unavailable_reason()})
             self.last_health = out
@@ -226,12 +326,17 @@ class MT5Bridge:
                                    "fix": f"Open Settings > Symbol mapping and choose the broker's name for {inst}."})
             out["symbols"] = syms
         self.last_health = out
+        self.refresh_server_offset()
+        out["server_offset_s"] = self.server_offset_s
+        out["server_offset_trusted"] = self.server_offset_trusted
+        out["configured"] = {"login": self.configured_login or None, "server": self._server, "path": self._path}
+        out["live_unlocked"] = self.live_unlocked
         return out
 
     def is_ready(self) -> bool:
         h = self.last_health
         return bool(h.get("connected")) and not any(
-            i["code"] in ("algo", "account_trade", "terminal", "account_mismatch") for i in h.get("issues", []))
+            i["code"] in ("algo", "account_trade", "terminal", "account_mismatch", "server") for i in h.get("issues", []))
 
     def account_mode(self) -> Optional[str]:
         return (self.last_health.get("account") or {}).get("trade_mode")
@@ -252,11 +357,42 @@ class MT5Bridge:
         self.symbol_map.update({k: v for k, v in mapping.items() if k in self.DEFAULT_MAP and v})
         self.db.kv_set("mt5_symbol_map", self.symbol_map)
 
+    def auto_map_symbols(self) -> dict[str, str]:
+        """If a mapped symbol does not exist at this broker, switch to the best detected candidate
+        (e.g. XAUUSDm, XAUUSD., GOLD, BTCUSDm). Mappings that already work are never changed."""
+        if not self.connected:
+            return {}
+        changed: dict[str, str] = {}
+        with self._lock:
+            cands = self.detect_symbols()
+            for inst, cur in list(self.symbol_map.items()):
+                if self.mt5.symbol_select(cur, True):
+                    continue
+                for c in cands.get(inst, []):
+                    if self.mt5.symbol_select(c, True):
+                        changed[inst] = c
+                        break
+        if changed:
+            log.info("MT5 symbols auto-mapped: %s", changed)
+            self.set_symbol_map(changed)
+        return changed
+
+    def enabled_instruments(self) -> list[str]:
+        """Instruments whose broker symbol is available (from the last health check)."""
+        syms = self.last_health.get("symbols") or {}
+        return [inst for inst in self.DEFAULT_MAP if syms.get(inst)]
+
     def sym(self, instrument: str) -> str:
         return self.symbol_map.get(instrument, instrument)
 
+    def instrument_for(self, symbol: str) -> str:
+        for inst, s in self.symbol_map.items():
+            if s == symbol:
+                return inst
+        return symbol
+
     def rates(self, instrument: str, timeframe: str = "M5", count: int = 2500) -> list[dict]:
-        """Closed candles (the forming bar is excluded)."""
+        """Closed candles (the forming bar is excluded), timestamps converted from broker time to UTC."""
         with self._lock:
             tf = getattr(self.mt5, f"TIMEFRAME_{timeframe}")
             sym = self.sym(instrument)
@@ -264,7 +400,8 @@ class MT5Bridge:
             arr = self.mt5.copy_rates_from_pos(sym, tf, 1, count)
         if arr is None:
             return []
-        return [{"time": int(r["time"]), "open": float(r["open"]), "high": float(r["high"]), "low": float(r["low"]),
+        off = self.server_offset_s
+        return [{"time": int(r["time"]) - off, "open": float(r["open"]), "high": float(r["high"]), "low": float(r["low"]),
                  "close": float(r["close"]), "volume": float(r["tick_volume"])} for r in arr]
 
     def symbol_snapshot(self, instrument: str) -> Optional[dict]:
@@ -273,11 +410,16 @@ class MT5Bridge:
             tick = self.mt5.symbol_info_tick(self.sym(instrument))
         if info is None:
             return None
+        bid, ask = getattr(tick, "bid", None), getattr(tick, "ask", None)
+        spread_price = (ask - bid) if (bid and ask) else float(info.spread) * info.point
         return {"spread_points": float(info.spread), "point": info.point, "digits": info.digits,
+                "spread_price": round(float(spread_price), 8),
                 "tick_value": getattr(info, "trade_tick_value", None), "tick_size": getattr(info, "trade_tick_size", None),
                 "volume_min": info.volume_min, "volume_step": info.volume_step, "volume_max": info.volume_max,
                 "contract_size": getattr(info, "trade_contract_size", 1.0),
-                "bid": getattr(tick, "bid", None), "ask": getattr(tick, "ask", None)}
+                "stops_level": getattr(info, "trade_stops_level", 0),
+                "bid": bid, "ask": ask,
+                "tick_time_utc": self.to_utc(getattr(tick, "time", 0) or 0) if getattr(tick, "time", 0) else None}
 
     # ================================================================ order helpers
     def normalize_volume(self, info: Any, volume: float) -> float:
@@ -339,7 +481,9 @@ class MT5Bridge:
             req = {**request, "type_filling": mode}
             chk = self.mt5.order_check(req)
             code = getattr(chk, "retcode", None)
-            if chk is None or code not in (0, 10009):
+            if chk is None:  # the terminal rejected the request itself (bad argument): say which one
+                return None, f"order_check rejected the request: {self._safe_error()}"
+            if code not in (0, 10009):
                 last_msg = f"order_check: {getattr(chk, 'comment', '') or retcode_message(code)}"
                 if code == 10030 or (chk is not None and "filling" in str(getattr(chk, "comment", "")).lower()):
                     continue  # try next filling mode
@@ -354,7 +498,7 @@ class MT5Bridge:
 
     # ================================================================ order flow
     def place_order(self, *, signal_id: str, instrument: str, direction: str, volume: float, sl: float,
-                    tp1: float, tp2: float, cooldown_s: float = 60.0) -> OrderResult:
+                    tp1: float, tp2: float, cooldown_s: float = 60.0, extra_meta: Optional[dict] = None) -> OrderResult:
         """Place a Guardian-approved market order. Idempotent by signal_id."""
         sym = self.sym(instrument)
         if not self.available or not self.connected:
@@ -387,7 +531,7 @@ class MT5Bridge:
                 "action": self.mt5.TRADE_ACTION_DEAL, "symbol": sym, "volume": vol,
                 "type": self.mt5.ORDER_TYPE_BUY if buy else self.mt5.ORDER_TYPE_SELL,
                 "price": price, "sl": sl_v, "tp": tp_v, "deviation": self.deviation, "magic": self.magic,
-                "comment": f"QuantPilot|{signal_id}"[:31], "type_time": self.mt5.ORDER_TIME_GTC,
+                "comment": _comment(f"QP|{signal_id}"), "type_time": self.mt5.ORDER_TIME_GTC,
             }
             if not self.db.claim_signal(signal_id, request):
                 prev = self.db.signal_order(signal_id) or {}
@@ -406,7 +550,8 @@ class MT5Bridge:
             self._last_order_ts[instrument] = time.time()
             self.meta[str(ticket)] = {"signal_id": signal_id, "instrument": instrument, "direction": direction,
                                       "entry": fill_price, "initial_sl": sl_v, "tp1": tp1, "tp2": tp_v,
-                                      "initial_volume": vol, "be": False, "tp1_hit": False}
+                                      "initial_volume": vol, "be": False, "tp1_hit": False, "opened_ts": time.time(),
+                                      **(extra_meta or {})}
             self.db.kv_set("mt5_position_meta", self.meta)
             self._emit_log("order_filled", sym, code, ticket, fill_price, vol, f"Trade placed on MT5 · Ticket #{ticket}", request)
             return OrderResult(True, f"Trade placed on MT5 · Ticket #{ticket}", retcode=code, ticket=ticket,
@@ -439,7 +584,7 @@ class MT5Bridge:
             request = {"action": self.mt5.TRADE_ACTION_DEAL, "symbol": p.symbol, "volume": vol, "position": int(ticket),
                        "type": self.mt5.ORDER_TYPE_SELL if is_buy else self.mt5.ORDER_TYPE_BUY,
                        "price": tick.bid if is_buy else tick.ask, "deviation": self.deviation, "magic": self.magic,
-                       "comment": f"QP|{reason}"[:31], "type_time": self.mt5.ORDER_TIME_GTC}
+                       "comment": _comment(f"QP|{reason}"), "type_time": self.mt5.ORDER_TIME_GTC}
             res, msg = self._check_and_send(request, info)
             code = getattr(res, "retcode", None)
             ok = res is not None and code in OK_SEND
@@ -474,6 +619,14 @@ class MT5Bridge:
             m = self.meta.get(str(p.ticket))
             if not m:
                 continue
+            if m.get("test"):  # random TEST scalper: broker SL/TP book it; we only enforce the max hold time
+                age = time.time() - float(m.get("opened_ts", time.time()))
+                if age >= float(m.get("max_hold_s", 180)) and not m.get("closing"):
+                    res = self.close_position(p.ticket, None, "Test max hold")
+                    if res.ok:
+                        m["closing"] = True
+                    events.append({"type": "test_timeout", "ticket": p.ticket, "ok": res.ok, "profit": p.profit})
+                continue
             long_ = m["direction"] == "LONG"
             r = abs(m["entry"] - m["initial_sl"])
             if r <= 0:
@@ -486,10 +639,20 @@ class MT5Bridge:
                     events.append({"type": "be", "ticket": p.ticket})
             hit_tp1 = (px >= m["tp1"]) if long_ else (px <= m["tp1"])
             if not m["tp1_hit"] and hit_tp1:
-                half = p.volume / 2
-                res = self.close_position(p.ticket, half, "Partial 50% at TP1")
+                with self._lock:
+                    info = self.mt5.symbol_info(p.symbol)
+                half = self.normalize_volume(info, p.volume / 2) if info is not None else 0.0
+                if half > 0 and (p.volume - half) >= getattr(info, "volume_min", 0.0) - 1e-9:
+                    res = self.close_position(p.ticket, half, "Partial 50% at TP1")
+                    events.append({"type": "tp1", "ticket": p.ticket, "ok": res.ok})
+                else:
+                    # position is already the minimum lot: no partial possible, protect it at break-even instead
+                    self._emit_log("info", p.symbol, None, int(p.ticket), px, p.volume,
+                                   "TP1 reached: volume too small to split, keeping full size with a break-even stop.")
+                    if not m["be"] and self.modify_sl(p.ticket, round(m["entry"], 5), p.tp, "Break-even at TP1").ok:
+                        m["be"] = True
+                    events.append({"type": "tp1_nosplit", "ticket": p.ticket, "ok": True})
                 m["tp1_hit"] = True
-                events.append({"type": "tp1", "ticket": p.ticket, "ok": res.ok})
             if m["tp1_hit"]:
                 trail = px - r if long_ else px + r
                 better = (trail > p.sl) if long_ else (trail < p.sl or p.sl == 0)
@@ -508,15 +671,58 @@ class MT5Bridge:
             deals = self.mt5.history_deals_get(now - timedelta(days=days), now) or []
         pos_out = [{"ticket": p.ticket, "symbol": p.symbol, "type": "BUY" if p.type == 0 else "SELL", "volume": p.volume,
                     "price_open": p.price_open, "price_current": p.price_current, "sl": p.sl, "tp": p.tp,
-                    "profit": p.profit, "magic": p.magic, "comment": p.comment, "time": p.time,
-                    "quantpilot": p.magic == self.magic} for p in positions]
+                    "profit": p.profit, "magic": p.magic, "comment": p.comment, "time": self.to_utc(p.time),
+                    "instrument": self.instrument_for(p.symbol), "quantpilot": p.magic == self.magic} for p in positions]
         deal_out = [{"ticket": d.ticket, "position_id": d.position_id, "symbol": d.symbol,
                      "type": "BUY" if d.type == 0 else "SELL", "entry": {0: "IN", 1: "OUT", 2: "INOUT", 3: "OUT_BY"}.get(d.entry, "?"),
-                     "volume": d.volume, "price": d.price, "profit": d.profit, "time": d.time, "magic": d.magic,
+                     "volume": d.volume, "price": d.price, "profit": d.profit, "time": self.to_utc(d.time), "magic": d.magic,
                      "comment": d.comment, "quantpilot": d.magic == self.magic}
                     for d in deals if getattr(d, "symbol", "")]
         deal_out.sort(key=lambda d: d["time"], reverse=True)
         return {"positions": pos_out, "deals": deal_out[:100]}
+
+    # MT5 ENUM_DEAL_REASON
+    DEAL_REASONS = {0: "Manual close (terminal)", 1: "Manual close (mobile)", 2: "Manual close (web)",
+                    4: "Stop loss", 5: "Take profit", 6: "Stop out (margin)"}
+
+    def closed_trades(self, days: int = 7) -> list[dict]:
+        """One journal record per fully closed QUANT PILOT position (opened with our magic number).
+
+        P/L sums profit, commission, swap and fee over every deal of the position (partials included).
+        Records use the same shape as paper trades so ``Database.record_trade`` can store them.
+        """
+        if not self.connected:
+            return []
+        with self._lock:
+            now = datetime.now(timezone.utc) + timedelta(hours=24)
+            deals = self.mt5.history_deals_get(now - timedelta(days=days), now) or []
+            open_ids = {int(p.ticket) for p in (self.mt5.positions_get() or [])}
+        by_pos: dict[int, list[Any]] = {}
+        for d in deals:
+            pid = int(getattr(d, "position_id", 0) or 0)
+            if pid and getattr(d, "symbol", ""):
+                by_pos.setdefault(pid, []).append(d)
+        out: list[dict] = []
+        for pid, ds in by_pos.items():
+            ins = [d for d in ds if d.entry == 0]
+            outs = [d for d in ds if d.entry in (1, 2, 3)]
+            if not ins or not outs or pid in open_ids or ins[0].magic != self.magic:
+                continue
+            first, last = min(ins, key=lambda d: d.time), max(outs, key=lambda d: d.time)
+            pnl = sum(float(getattr(d, "profit", 0.0) or 0.0) + float(getattr(d, "commission", 0.0) or 0.0)
+                      + float(getattr(d, "swap", 0.0) or 0.0) + float(getattr(d, "fee", 0.0) or 0.0) for d in ds)
+            meta = self.meta.get(str(pid), {})
+            code = getattr(last, "reason", None)
+            reason = self.DEAL_REASONS.get(int(code)) if code is not None else None
+            if reason is None:  # 3 = closed by QUANT PILOT itself: use our close comment (Kill switch, Partial, Manual close...)
+                reason = (last.comment or "").replace("QP|", "").strip() or "Closed by QUANT PILOT"
+            out.append({"id": f"mt5-{pid}", "signal_id": meta.get("signal_id") or (first.comment or "").replace("QuantPilot|", "").replace("QP|", ""),
+                        "instrument": meta.get("instrument") or self.instrument_for(first.symbol),
+                        "direction": "LONG" if first.type == 0 else "SHORT", "venue": "mt5", "ticket": pid,
+                        "initial_volume": float(sum(d.volume for d in ins)), "entry_price": float(first.price),
+                        "exit_price": float(last.price), "realized_pnl": round(pnl, 2),
+                        "opened_at": self.to_utc(first.time), "closed_at": self.to_utc(last.time), "close_reason": reason})
+        return out
 
     def close_all_magic(self) -> list[OrderResult]:
         with self._lock:
@@ -535,7 +741,7 @@ class MT5Bridge:
                 return {"ok": False, "message": f"No quotes for {sym}. Is the market open?"}
             request = {"action": self.mt5.TRADE_ACTION_DEAL, "symbol": sym, "volume": info.volume_min,
                        "type": self.mt5.ORDER_TYPE_BUY, "price": tick.ask, "deviation": self.deviation,
-                       "magic": self.magic, "comment": "QuantPilot|TEST", "type_time": self.mt5.ORDER_TIME_GTC}
+                       "magic": self.magic, "comment": "QP|TEST", "type_time": self.mt5.ORDER_TIME_GTC}
             res, msg = self._check_and_send(request, info)
             code = getattr(res, "retcode", None)
             if res is None or code not in OK_SEND:

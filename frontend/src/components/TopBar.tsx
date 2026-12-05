@@ -14,11 +14,48 @@ const MODE_STYLE: Record<string, string> = {
 
 export function ModePill() {
   const mode = useStore((s) => s.mode);
+  const autoTrade = useStore((s) => s.autoTrade);
+  const execution = useStore((s) => s.execution);
+  const analystMode = useStore((s) => s.analystMode);
+  const aiProvider = useStore((s) => s.aiProvider);
+  const autoLabel = execution === "mt5" ? "AUTO ON" : autoTrade ? "AUTO PAUSED" : null;
   return (
-    <span data-cursor="Mode" className={`chip font-mono tracking-widest ${MODE_STYLE[mode] ?? MODE_STYLE.DEMO}`}>
-      <span className={`h-1.5 w-1.5 rounded-full ${mode === "MT5 LIVE" ? "bg-white animate-pulse" : "bg-current"}`} />
-      {mode}
+    <span className="inline-flex items-center gap-1.5">
+      <span data-cursor="Mode" className={`chip font-mono tracking-widest ${MODE_STYLE[mode] ?? MODE_STYLE.DEMO}`}>
+        <span className={`h-1.5 w-1.5 rounded-full ${mode === "MT5 LIVE" ? "bg-white animate-pulse" : "bg-current"}`} />
+        {mode}
+      </span>
+      {autoLabel && (
+        <span title="Auto-trading (Settings)" className={`chip font-mono text-[10px] tracking-widest ${execution === "mt5" ? "border-profit/60 text-emerald-200" : "border-warn/50 text-amber-200"}`}>
+          {autoLabel}
+        </span>
+      )}
+      <span title="AI judge for each setup" className="chip hidden text-[10px] tracking-wide text-violet-200 border-violet-neon/40 md:inline-flex">
+        AI · {analystMode === "mock" ? "Rules" : aiProvider}
+      </span>
     </span>
+  );
+}
+
+/** Two-way switch between the real strategy and the random 1-minute TEST scalper. */
+export function StrategySwitch() {
+  const strategy = useStore((s) => s.strategy);
+  const timeframe = useStore((s) => s.timeframe);
+  const test = strategy === "test_scalper";
+  const choose = async (name: string) => {
+    if (name === strategy) return;
+    const r = await post<{ ok: boolean; message?: string }>("/api/strategy", { strategy: name });
+    if (!r.ok) useStore.getState().pushToast({ level: "warning", title: "Strategy unchanged", message: r.message ?? "" });
+  };
+  const seg = (on: boolean, danger: boolean) =>
+    `rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ${on ? (danger ? "bg-amber-500/25 text-amber-100 shadow-[0_0_12px_rgba(245,158,11,0.35)]" : "bg-cyan-500/20 text-white shadow-glow") : "text-slate-400 hover:text-slate-200"}`;
+  return (
+    <div className="flex items-center gap-0.5 rounded-lg border border-white/10 bg-black/30 p-0.5" title="Which strategy places trades">
+      <button data-cursor="Strategy" className={seg(!test, false)} onClick={() => choose("liquidity_sweep")}>Liquidity Sweep</button>
+      <button data-cursor="Strategy" className={seg(test, true)} onClick={() => choose("test_scalper")}>
+        Test 1-min{test ? ` · ${timeframe}` : ""}
+      </button>
+    </div>
   );
 }
 
@@ -86,6 +123,7 @@ export function TopBar() {
       </div>
       <div className="mx-auto hidden lg:block"><SessionBadge /></div>
       <div className="ml-auto flex items-center gap-2">
+        <StrategySwitch />
         <motion.button
           data-tour="scenario"
           data-cursor="Play"
