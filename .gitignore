@@ -9,3 +9,5 @@ frontend/dist/
 backend/*.db-wal
 backend/*.db-shm
 backend/.secrets/
+run.bat
+tests/test_risk.py

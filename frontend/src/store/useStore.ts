@@ -25,7 +25,7 @@ export interface AgentLive {
 /** Pending strategy switch shown in the confirmation popup. */
 export interface SwitchRequest {
   stop: string[]; // deployment ids to stop
-  start?: { strategy: string; account_id: string; instruments: string[]; params?: Record<string, number> } | null;
+  start?: { strategy: string; account_id: string; instruments: string[]; params?: Record<string, number | string> } | null;
   startId?: string | null; // resume a saved deployment instead of creating one
   title?: string;
   onDone?: () => void;

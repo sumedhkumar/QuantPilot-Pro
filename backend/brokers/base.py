@@ -55,6 +55,8 @@ class OrderRequest:
     cooldown_s: float = 60.0
     extra_meta: Optional[dict] = None
     ts: Optional[float] = None
+    comment: Optional[str] = None
+    magic: Optional[int] = None
 
 
 @dataclass

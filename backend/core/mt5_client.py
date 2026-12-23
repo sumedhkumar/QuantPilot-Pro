@@ -104,6 +104,7 @@ class MT5Bridge:
         self.db = db
         self._login, self._password, self._server, self._path = login, password, server, path
         self.magic = magic
+        self.extra_magics: set[int] = {int(m) for m in (db.kv_get("mt5_magics", []) or []) if m}
         self.deviation = deviation
         self.mt5 = mt5_module if mt5_module is not None else _load_mt5()
         self.allow_live_env = allow_live_env
@@ -509,10 +510,24 @@ class MT5Bridge:
             return res, retcode_message(getattr(res, "retcode", None))
         return None, last_msg
 
+    def _is_ours(self, magic_val: Any) -> bool:
+        try:
+            m = int(magic_val or 0)
+        except (TypeError, ValueError):
+            return False
+        return m == self.magic or m in self.extra_magics
+
+    def register_magics(self, magics: list[int]) -> None:
+        new = {int(m) for m in magics if m and int(m) > 0 and int(m) != self.magic}
+        if new - self.extra_magics:
+            self.extra_magics |= new
+            self.db.kv_set("mt5_magics", sorted(self.extra_magics))
+
     # ================================================================ order flow
     def place_order(self, *, signal_id: str, instrument: str, direction: str, volume: float, sl: float,
                     tp1: float, tp2: float, cooldown_s: float = 60.0, extra_meta: Optional[dict] = None,
-                    cooldown_key: Optional[str] = None) -> OrderResult:
+                    cooldown_key: Optional[str] = None, comment: Optional[str] = None,
+                    magic: Optional[int] = None) -> OrderResult:
         """Place a Guardian-approved market order. Idempotent by signal_id."""
         sym = self.sym(instrument)
         if not self.available or not self.connected:
@@ -542,11 +557,15 @@ class MT5Bridge:
             if not ok:
                 self._emit_log("rejected", sym, None, None, price, vol, note)
                 return OrderResult(False, note, symbol=sym, price=price, volume=vol)
+            order_magic = int(magic) if (magic is not None and int(magic) > 0) else self.magic
+            if order_magic != self.magic:
+                self.register_magics([order_magic])
+            order_comment = _comment(comment.strip() if comment and comment.strip() else f"QP|{signal_id}")
             request = {
                 "action": self.mt5.TRADE_ACTION_DEAL, "symbol": sym, "volume": vol,
                 "type": self.mt5.ORDER_TYPE_BUY if buy else self.mt5.ORDER_TYPE_SELL,
-                "price": price, "sl": sl_v, "tp": tp_v, "deviation": self.deviation, "magic": self.magic,
-                "comment": _comment(f"QP|{signal_id}"), "type_time": self.mt5.ORDER_TIME_GTC,
+                "price": price, "sl": sl_v, "tp": tp_v, "deviation": self.deviation, "magic": order_magic,
+                "comment": order_comment, "type_time": self.mt5.ORDER_TIME_GTC,
             }
             if not self.db.claim_signal(signal_id, request):
                 prev = self.db.signal_order(signal_id) or {}
@@ -560,7 +579,7 @@ class MT5Bridge:
                 self._emit_log("order_failed", sym, code, None, price, vol, full, request)
                 return OrderResult(False, full, retcode=code, symbol=sym, price=price, volume=vol)
             fill_price = float(getattr(res, "price", 0.0) or price)
-            ticket = self._find_position_ticket(sym, signal_id) or int(getattr(res, "order", 0) or 0) or None
+            ticket = self._find_position_ticket(sym, signal_id, order_comment, order_magic) or int(getattr(res, "order", 0) or 0) or None
             self.db.finish_signal(signal_id, "filled", code, msg, ticket, fill_price)
             self._last_order_ts[ckey] = time.time()
             self.meta[str(ticket)] = {"signal_id": signal_id, "instrument": instrument, "direction": direction,
@@ -572,12 +591,16 @@ class MT5Bridge:
             return OrderResult(True, f"Trade placed on MT5 · Ticket #{ticket}", retcode=code, ticket=ticket,
                                price=fill_price, volume=vol, symbol=sym)
 
-    def _find_position_ticket(self, sym: str, signal_id: str) -> Optional[int]:
+    def _find_position_ticket(self, sym: str, signal_id: str, order_comment: str = "", order_magic: Optional[int] = None) -> Optional[int]:
+        needle = order_comment or signal_id[:20]
+        target_magic = order_magic if order_magic is not None else self.magic
         for _ in range(5):
             positions = self.mt5.positions_get(symbol=sym) or []
-            mine = [p for p in positions if p.magic == self.magic and signal_id[:20] in (p.comment or "")]
+            mine = [p for p in positions if p.magic == target_magic and needle in (p.comment or "")]
             if not mine:
-                mine = [p for p in positions if p.magic == self.magic]
+                mine = [p for p in positions if p.magic == target_magic]
+            if not mine:
+                mine = [p for p in positions if self._is_ours(p.magic)]
             if mine:
                 return int(max(mine, key=lambda p: p.time).ticket)
             time.sleep(0.2)
@@ -598,7 +621,7 @@ class MT5Bridge:
             is_buy = p.type == self.mt5.POSITION_TYPE_BUY
             request = {"action": self.mt5.TRADE_ACTION_DEAL, "symbol": p.symbol, "volume": vol, "position": int(ticket),
                        "type": self.mt5.ORDER_TYPE_SELL if is_buy else self.mt5.ORDER_TYPE_BUY,
-                       "price": tick.bid if is_buy else tick.ask, "deviation": self.deviation, "magic": self.magic,
+                       "price": tick.bid if is_buy else tick.ask, "deviation": self.deviation, "magic": p.magic or self.magic,
                        "comment": _comment(f"QP|{reason}"), "type_time": self.mt5.ORDER_TIME_GTC}
             res, msg = self._check_and_send(request, info)
             code = getattr(res, "retcode", None)
@@ -615,7 +638,7 @@ class MT5Bridge:
                 return OrderResult(False, f"Position #{ticket} not found.")
             p = pos_list[0]
             request = {"action": self.mt5.TRADE_ACTION_SLTP, "symbol": p.symbol, "position": int(ticket),
-                       "sl": sl, "tp": tp, "magic": self.magic}
+                       "sl": sl, "tp": tp, "magic": p.magic or self.magic}
             res = self.mt5.order_send(request)
             code = getattr(res, "retcode", None)
             ok = res is not None and code in OK_SEND
@@ -629,7 +652,7 @@ class MT5Bridge:
         if not self.connected:
             return events
         with self._lock:
-            positions = [p for p in (self.mt5.positions_get() or []) if p.magic == self.magic]
+            positions = [p for p in (self.mt5.positions_get() or []) if self._is_ours(p.magic)]
         for p in positions:
             m = self.meta.get(str(p.ticket))
             if not m:
@@ -687,11 +710,11 @@ class MT5Bridge:
         pos_out = [{"ticket": p.ticket, "symbol": p.symbol, "type": "BUY" if p.type == 0 else "SELL", "volume": p.volume,
                     "price_open": p.price_open, "price_current": p.price_current, "sl": p.sl, "tp": p.tp,
                     "profit": p.profit, "magic": p.magic, "comment": p.comment, "time": self.to_utc(p.time),
-                    "instrument": self.instrument_for(p.symbol), "quantpilot": p.magic == self.magic} for p in positions]
+                    "instrument": self.instrument_for(p.symbol), "quantpilot": self._is_ours(p.magic)} for p in positions]
         deal_out = [{"ticket": d.ticket, "position_id": d.position_id, "symbol": d.symbol,
                      "type": "BUY" if d.type == 0 else "SELL", "entry": {0: "IN", 1: "OUT", 2: "INOUT", 3: "OUT_BY"}.get(d.entry, "?"),
                      "volume": d.volume, "price": d.price, "profit": d.profit, "time": self.to_utc(d.time), "magic": d.magic,
-                     "comment": d.comment, "quantpilot": d.magic == self.magic}
+                     "comment": d.comment, "quantpilot": self._is_ours(d.magic)}
                     for d in deals if getattr(d, "symbol", "")]
         deal_out.sort(key=lambda d: d["time"], reverse=True)
         return {"positions": pos_out, "deals": deal_out[:100]}
@@ -721,7 +744,7 @@ class MT5Bridge:
         for pid, ds in by_pos.items():
             ins = [d for d in ds if d.entry == 0]
             outs = [d for d in ds if d.entry in (1, 2, 3)]
-            if not ins or not outs or pid in open_ids or ins[0].magic != self.magic:
+            if not ins or not outs or pid in open_ids or not self._is_ours(ins[0].magic):
                 continue
             first, last = min(ins, key=lambda d: d.time), max(outs, key=lambda d: d.time)
             pnl = sum(float(getattr(d, "profit", 0.0) or 0.0) + float(getattr(d, "commission", 0.0) or 0.0)
@@ -741,7 +764,7 @@ class MT5Bridge:
 
     def close_all_magic(self) -> list[OrderResult]:
         with self._lock:
-            positions = [p for p in (self.mt5.positions_get() or []) if p.magic == self.magic] if self.connected else []
+            positions = [p for p in (self.mt5.positions_get() or []) if self._is_ours(p.magic)] if self.connected else []
         return [self.close_position(p.ticket, None, "Kill switch") for p in positions]
 
     def send_test_order(self, instrument: str = "XAUUSD", hold_seconds: float = 3.0) -> dict:

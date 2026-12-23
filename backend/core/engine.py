@@ -191,7 +191,22 @@ class Engine:
             except Exception:  # noqa: BLE001 - one broken account must not stop the desk
                 log.exception("Could not load account %s", rec.get("id"))
         self.deployments = {d["id"]: d for d in db.deployments() if d["account_id"] in self.accounts}
+        self._sync_magics()
         self._ensure_demo_markets()
+
+    def _sync_magics(self) -> None:
+        magics = []
+        for d in self.deployments.values():
+            raw = (d.get("params") or {}).get("magic_number")
+            if raw not in (None, ""):
+                try:
+                    m = int(raw)
+                    if m > 0:
+                        magics.append(m)
+                except (TypeError, ValueError):
+                    pass
+        if magics:
+            self.bridge.register_magics(magics)
 
     def _stored_params(self, key: str) -> dict:
         stored = self.db.kv_get(f"params:{key}", None)
@@ -1209,6 +1224,32 @@ class Engine:
         self.hub.emit("accounts", {"accounts": [self.account_info(rt) for rt in self.accounts.values()],
                                    "mode": self.mode_label()})
 
+    @staticmethod
+    def _validate_lot_sizing(params: dict, default_comment: str = "", default_magic: int = 20260101) -> tuple[Optional[str], dict]:
+        mode = str((params or {}).get("lot_mode", "dynamic")).strip().lower()
+        if mode not in ("dynamic", "fixed"):
+            return "Lot size mode must be 'fixed' or 'dynamic'.", {}
+        raw_lot = (params or {}).get("fixed_lot", 0.01)
+        try:
+            lot = float(raw_lot)
+        except (TypeError, ValueError):
+            return "Fixed lot size must be a number.", {}
+        if not (0 < lot <= 1000):
+            return "Fixed lot size must be greater than 0 (and at most 1000).", {}
+        raw_comment = (params or {}).get("order_comment")
+        comment = str(default_comment if raw_comment is None else raw_comment).strip()[:64] or default_comment[:64]
+        raw_magic = (params or {}).get("magic_number")
+        if raw_magic in (None, ""):
+            magic = int(default_magic)
+        else:
+            try:
+                magic = int(raw_magic)
+            except (TypeError, ValueError):
+                return "Magic number must be a whole number.", {}
+            if not (1 <= magic <= 2147483647):
+                return "Magic number must be between 1 and 2147483647.", {}
+        return None, {"lot_mode": mode, "fixed_lot": round(lot, 6), "order_comment": comment, "magic_number": magic}
+
     # ================================================================== deployments
     def deployment_info(self, d: dict) -> dict:
         strat = get_strategy(d["strategy"])
@@ -1225,7 +1266,12 @@ class Engine:
         pnl = sum(float(t.get("pnl") or 0) for t in self.db.trades(300, d["account_id"])
                   if t.get("deployment_id") == d["id"] and t.get("closed_at") and _utc_day(float(t["closed_at"])) == today)
         pnl += sum(float(p.get("unrealized_pnl") or 0) for p in mine)
-        return {**d, "strategy_label": strat.label, "account_label": rt.label if rt else "?", "broker": rt.kind if rt else "?",
+        params = dict(d.get("params") or {})
+        params.setdefault("lot_mode", "dynamic")
+        params.setdefault("fixed_lot", 0.01)
+        params.setdefault("order_comment", f"QP_{strat.label}")
+        params.setdefault("magic_number", self.settings.mt5_magic)
+        return {**d, "params": params, "strategy_label": strat.label, "account_label": rt.label if rt else "?", "broker": rt.kind if rt else "?",
                 "timeframe": tf, "state": state, "state_reason": reason, "open_positions": len(mine),
                 "today_pnl": round(pnl, 2), "demo_only": strat.demo_only, "info": strat.info(d.get("params"))}
 
@@ -1251,6 +1297,9 @@ class Engine:
                     + (" (connect it first, or set the symbol mapping)." if rt.kind != "paper" else ".")), {}
         if strat.demo_only and rt.environment() in REAL_MONEY_ENVS:
             return f"{strat.label} only runs on paper, demo or testnet accounts.", {}
+        lot_err, sizing = self._validate_lot_sizing(params or {}, default_comment=f"QP_{strat.label}", default_magic=self.settings.mt5_magic)
+        if lot_err:
+            return lot_err, {}
         merged = {**self.params_for(strategy), **{k: v for k, v in (params or {}).items() if k in strat.params}}
         errs = strat.validate_params(merged, self.rules)
         if errs:
@@ -1259,7 +1308,7 @@ class Engine:
             if (d["id"] != dep_id and d["status"] == "active" and d["strategy"] == strategy and d["account_id"] == account_id
                     and set(d["instruments"]) & set(instruments)):
                 return f"{strat.label} is already running on {rt.label} for {', '.join(sorted(set(d['instruments']) & set(instruments)))}.", {}
-        return None, strat.coerce(merged)
+        return None, {**strat.coerce(merged), **sizing}
 
     def create_deployment(self, strategy: str, account_id: str, instruments: list[str], params: Optional[dict] = None,
                           start: bool = True) -> dict:
@@ -1271,6 +1320,7 @@ class Engine:
                "params": coerced, "status": "active" if start else "stopped", "created": time.time()}
         self.db.save_deployment(dep)
         self.deployments[dep["id"]] = dep
+        self._sync_magics()
         self._ensure_demo_markets()
         msg = self._after_start(dep) if start else "Saved (stopped)."
         self._emit_deployments()
@@ -1305,6 +1355,7 @@ class Engine:
             return {"ok": False, "message": err}
         d.update({"instruments": inst, "params": coerced})
         self.db.save_deployment(d)
+        self._sync_magics()
         self._ensure_demo_markets()
         self._emit_deployments()
         return {"ok": True, "deployment": self.deployment_info(d)}

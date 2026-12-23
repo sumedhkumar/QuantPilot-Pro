@@ -80,6 +80,180 @@ function ParamSliders({ strat, vals, onChange, beginner }: { strat: StrategyInfo
   );
 }
 
+/** Segmented Fixed / Dynamic lot size toggle matching the strategy card header design. */
+function LotSizeToggle({
+  mode,
+  lot,
+  disabled,
+  onChange,
+}: {
+  mode: "fixed" | "dynamic";
+  lot: number;
+  disabled?: boolean;
+  onChange: (nextMode: "fixed" | "dynamic", nextLot: number) => void;
+}) {
+  const [draft, setDraft] = useState(String(lot));
+  useEffect(() => { setDraft(String(lot)); }, [lot]);
+
+  const commitLot = () => {
+    const parsed = Number(draft);
+    if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 1000) {
+      setDraft(String(lot));
+      useStore.getState().pushToast({ level: "warning", title: "Invalid lot size", message: "Enter a lot size between 0.0001 and 1000." });
+      return;
+    }
+    if (parsed !== lot) onChange("fixed", parsed);
+  };
+
+  return (
+    <div
+      className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-black/30 p-1"
+      role="group"
+      aria-label="Lot sizing mode"
+    >
+      <button
+        type="button"
+        disabled={disabled}
+        aria-pressed={mode === "fixed"}
+        onClick={() => onChange("fixed", lot > 0 ? lot : 0.01)}
+        className={`rounded-lg px-3 py-1 text-[11.5px] font-semibold transition-colors disabled:opacity-40 ${
+          mode === "fixed"
+            ? "border border-cyan-400/60 bg-cyan-500/20 text-cyan-200 shadow-sm"
+            : "border border-transparent text-slate-400 hover:text-slate-200"
+        }`}
+      >
+        Fixed
+      </button>
+      {mode === "fixed" && (
+        <input
+          type="number"
+          min={0.0001}
+          max={1000}
+          step={0.01}
+          disabled={disabled}
+          value={draft}
+          aria-label="Fixed lot size"
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={commitLot}
+          onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
+          className="num w-[76px] rounded-lg border border-white/15 bg-black/40 px-2 py-1 text-[11.5px] text-white outline-none focus:border-cyan-400/60 disabled:opacity-40"
+        />
+      )}
+      <button
+        type="button"
+        disabled={disabled}
+        aria-pressed={mode === "dynamic"}
+        onClick={() => onChange("dynamic", lot > 0 ? lot : 0.01)}
+        className={`rounded-lg px-3 py-1 text-[11.5px] font-semibold transition-colors disabled:opacity-40 ${
+          mode === "dynamic"
+            ? "border border-cyan-400/60 bg-cyan-500/20 text-cyan-200 shadow-sm"
+            : "border border-transparent text-slate-400 hover:text-slate-200"
+        }`}
+      >
+        Dynamic
+      </button>
+    </div>
+  );
+}
+
+function OrderCommentInput({
+  value,
+  defaultValue,
+  disabled,
+  showLabel = true,
+  onCommit,
+}: {
+  value: string;
+  defaultValue: string;
+  disabled?: boolean;
+  showLabel?: boolean;
+  onCommit: (next: string) => void;
+}) {
+  const [draft, setDraft] = useState(value);
+  useEffect(() => { setDraft(value); }, [value]);
+
+  const commit = () => {
+    const next = draft.trim() || defaultValue;
+    setDraft(next);
+    if (next !== value) onCommit(next);
+  };
+
+  return (
+    <label className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-black/30 px-2.5 py-1 focus-within:border-cyan-400/60">
+      {showLabel && <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Comment</span>}
+      <input
+        type="text"
+        maxLength={64}
+        disabled={disabled}
+        value={draft}
+        placeholder={defaultValue}
+        aria-label="Order comment"
+        title="Order comment (defaults to QP_<Strategy Name>; MT5 truncates to 26 chars)"
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
+        className="w-40 bg-transparent py-0.5 text-[11.5px] text-slate-100 placeholder:text-slate-500 outline-none disabled:opacity-40"
+      />
+    </label>
+  );
+}
+
+function MagicNumberInput({
+  value,
+  disabled,
+  showLabel = true,
+  onCommit,
+}: {
+  value: number;
+  disabled?: boolean;
+  showLabel?: boolean;
+  onCommit: (next: number) => void;
+}) {
+  const [draft, setDraft] = useState(String(value));
+  useEffect(() => { setDraft(String(value)); }, [value]);
+
+  const commit = () => {
+    const parsed = Math.trunc(Number(draft));
+    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 2147483647) {
+      setDraft(String(value));
+      useStore.getState().pushToast({ level: "warning", title: "Invalid magic number", message: "Enter a whole number between 1 and 2147483647." });
+      return;
+    }
+    setDraft(String(parsed));
+    if (parsed !== value) onCommit(parsed);
+  };
+
+  return (
+    <label className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-black/30 px-2.5 py-1 focus-within:border-cyan-400/60">
+      {showLabel && <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Magic</span>}
+      <input
+        type="number"
+        min={1}
+        max={2147483647}
+        step={1}
+        disabled={disabled}
+        value={draft}
+        placeholder="20260101"
+        aria-label="Magic number"
+        title="MT5 Magic number (identifies which strategy/EA placed the order)"
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
+        className="num w-20 bg-transparent py-0.5 text-[11.5px] text-slate-100 placeholder:text-slate-500 outline-none disabled:opacity-40"
+      />
+    </label>
+  );
+}
+
+function numericParams(params: Record<string, number | string>, strat?: StrategyInfo): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(params)) {
+    if (k === "lot_mode" || k === "fixed_lot" || k === "order_comment" || k === "magic_number") continue;
+    if (!strat || k in strat.params) out[k] = Number(v);
+  }
+  return out;
+}
+
 /** Activate a strategy: strategy → account → instruments → settings → activate. */
 export function DeploymentDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const strategies = useStore((s) => s.strategyInfo);
@@ -91,15 +265,19 @@ export function DeploymentDialog({ open, onClose }: { open: boolean; onClose: ()
   const [account, setAccount] = useState("");
   const [instruments, setInstruments] = useState<string[]>([]);
   const [vals, setVals] = useState<Record<string, number>>({});
+  const [lotMode, setLotMode] = useState<"fixed" | "dynamic">("dynamic");
+  const [fixedLot, setFixedLot] = useState<number>(0.01);
+  const [orderComment, setOrderComment] = useState<string>("");
+  const [magicNumber, setMagicNumber] = useState<number>(20260101);
   const [errors, setErrors] = useState<string[]>([]);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const strat = strategies.find((s) => s.key === strategy);
   const acc = accounts.find((a) => a.id === account);
   useEffect(() => {
     if (!open) return;
-    setStep(0); setStrategy(""); setAccount((accounts.find((a) => a.enabled && a.broker === "paper") ?? accounts.find((a) => a.enabled))?.id ?? ""); setInstruments([]); setVals({}); setErrors([]); setMsg(null);
+    setStep(0); setStrategy(""); setAccount((accounts.find((a) => a.enabled && a.broker === "paper") ?? accounts.find((a) => a.enabled))?.id ?? ""); setInstruments([]); setVals({}); setLotMode("dynamic"); setFixedLot(0.01); setOrderComment(""); setMagicNumber(20260101); setErrors([]); setMsg(null);
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { if (strat) setVals(strat.values); setInstruments([]); }, [strategy]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (strat) { setVals(strat.values); setOrderComment(`QP_${strat.label}`); } setInstruments([]); }, [strategy]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { setInstruments([]); }, [account]);
   const dv = useDebounced(vals, 300);
   useEffect(() => {
@@ -113,7 +291,7 @@ export function DeploymentDialog({ open, onClose }: { open: boolean; onClose: ()
     onClose();
     requestSwitch({
       stop: stopOthers ? sameAccountActive.map((d) => d.id) : [],
-      start: { strategy: strat.key, account_id: acc.id, instruments, params: vals },
+      start: { strategy: strat.key, account_id: acc.id, instruments, params: { ...vals, lot_mode: lotMode, fixed_lot: fixedLot, order_comment: orderComment.trim() || `QP_${strat.label}`, magic_number: magicNumber } },
       title: stopOthers ? "Switch strategy" : `Activate ${strat.label}`,
     });
   };
@@ -167,7 +345,20 @@ export function DeploymentDialog({ open, onClose }: { open: boolean; onClose: ()
       )}
       {step === 2 && strat && acc && <InstrumentPicker account={acc.id} strategy={strat.key} value={instruments} onChange={setInstruments} />}
       {step === 3 && strat && (
-        <div>
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-black/20 px-3 py-2">
+            <div>
+              <div className="text-[12px] font-semibold text-white">Lot size</div>
+              <div className="text-[11px] text-slate-400">
+                {lotMode === "fixed" ? `Always trade ${fixedLot} lot${fixedLot === 1 ? "" : "s"} (subject to AEGIS max risk).` : "Calculated automatically from AEGIS risk per trade."}
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <LotSizeToggle mode={lotMode} lot={fixedLot} onChange={(m, l) => { setLotMode(m); setFixedLot(l); }} />
+              <MagicNumberInput value={magicNumber} onCommit={setMagicNumber} />
+              <OrderCommentInput value={orderComment || `QP_${strat.label}`} defaultValue={`QP_${strat.label}`} onCommit={setOrderComment} />
+            </div>
+          </div>
           <ParamSliders strat={strat} vals={vals} onChange={setVals} beginner={beginner} />
           {errors.length > 0 && <ul className="mt-2 space-y-1 rounded-lg border border-loss/40 bg-loss/10 p-2.5 text-[12px] text-rose-200">{errors.map((e) => <li key={e}>• {e}</li>)}</ul>}
           <p className="mt-3 text-[11.5px] text-slate-400">AEGIS limits (risk per trade, daily drawdown, max open trades) are shared by every strategy on {acc?.label}, so a second strategy never adds risk on top.</p>
@@ -197,24 +388,75 @@ function DeploymentCard({ d }: { d: DeploymentInfo }) {
   const strat = useStore((s) => s.strategyInfo.find((x) => x.key === d.strategy));
   const beginner = useStore((s) => s.beginner);
   const openCount = useStore((s) => s.positions.filter((p) => p.deployment_id === d.id).length);
+  const lotMode: "fixed" | "dynamic" = d.params.lot_mode === "fixed" ? "fixed" : "dynamic";
+  const fixedLot = typeof d.params.fixed_lot === "number" && d.params.fixed_lot > 0 ? d.params.fixed_lot : 0.01;
+  const defaultComment = `QP_${d.strategy_label}`;
+  const orderComment = typeof d.params.order_comment === "string" && d.params.order_comment.trim() ? d.params.order_comment : defaultComment;
+  const magicNumber = typeof d.params.magic_number === "number" && d.params.magic_number > 0 ? d.params.magic_number : 20260101;
   const [open, setOpen] = useState(false);
-  const [vals, setVals] = useState<Record<string, number>>(d.params);
+  const [vals, setVals] = useState<Record<string, number>>(() => numericParams(d.params, strat));
   const [instruments, setInstruments] = useState<string[]>(d.instruments);
   const [errors, setErrors] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
-  const pKey = JSON.stringify(d.params);
+  const [savingLot, setSavingLot] = useState(false);
+  const baseParams = numericParams(d.params, strat);
+  const pKey = JSON.stringify(baseParams);
   const iKey = d.instruments.join(",");
-  useEffect(() => { setVals(d.params); setInstruments(d.instruments); setErrors([]); }, [pKey, iKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { setVals(numericParams(d.params, strat)); setInstruments(d.instruments); setErrors([]); }, [pKey, iKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const dv = useDebounced(vals, 300);
   useEffect(() => {
     if (!open || JSON.stringify(dv) === pKey) return;
     put<{ ok: boolean; errors: string[] }>("/api/settings", { strategy: d.strategy, params: dv, validate_only: true }).then((x) => setErrors(x.errors)).catch(() => undefined);
   }, [dv]); // eslint-disable-line react-hooks/exhaustive-deps
   const dirty = JSON.stringify(vals) !== pKey || instruments.join(",") !== iKey;
+  const saveLot = async (nextMode: "fixed" | "dynamic", nextLot: number) => {
+    setSavingLot(true);
+    try {
+      const r = await patch<{ ok: boolean; message?: string }>(`/api/deployments/${d.id}`, {
+        params: { ...d.params, lot_mode: nextMode, fixed_lot: nextLot, order_comment: orderComment, magic_number: magicNumber },
+      });
+      useStore.getState().pushToast({
+        level: r.ok ? "success" : "warning",
+        title: r.ok ? `${d.strategy_label}: lot size updated` : "Not saved",
+        message: r.ok
+          ? (nextMode === "fixed" ? `Fixed ${nextLot} lot${nextLot === 1 ? "" : "s"} from the next ${d.timeframe} close.` : `Dynamic (AEGIS risk %) from the next ${d.timeframe} close.`)
+          : (r.message ?? "Could not update lot size."),
+      });
+    } catch { /* toast */ } finally { setSavingLot(false); }
+  };
+  const saveComment = async (nextComment: string) => {
+    setSavingLot(true);
+    try {
+      const r = await patch<{ ok: boolean; message?: string }>(`/api/deployments/${d.id}`, {
+        params: { ...d.params, lot_mode: lotMode, fixed_lot: fixedLot, order_comment: nextComment, magic_number: magicNumber },
+      });
+      useStore.getState().pushToast({
+        level: r.ok ? "success" : "warning",
+        title: r.ok ? `${d.strategy_label}: comment updated` : "Not saved",
+        message: r.ok ? `Order comment set to "${nextComment}".` : (r.message ?? "Could not update comment."),
+      });
+    } catch { /* toast */ } finally { setSavingLot(false); }
+  };
+  const saveMagic = async (nextMagic: number) => {
+    setSavingLot(true);
+    try {
+      const r = await patch<{ ok: boolean; message?: string }>(`/api/deployments/${d.id}`, {
+        params: { ...d.params, lot_mode: lotMode, fixed_lot: fixedLot, order_comment: orderComment, magic_number: nextMagic },
+      });
+      useStore.getState().pushToast({
+        level: r.ok ? "success" : "warning",
+        title: r.ok ? `${d.strategy_label}: magic number updated` : "Not saved",
+        message: r.ok ? `MT5 magic number set to ${nextMagic}.` : (r.message ?? "Could not update magic number."),
+      });
+    } catch { /* toast */ } finally { setSavingLot(false); }
+  };
   const save = async () => {
     setSaving(true);
     try {
-      const r = await patch<{ ok: boolean; message?: string }>(`/api/deployments/${d.id}`, { params: vals, instruments });
+      const r = await patch<{ ok: boolean; message?: string }>(`/api/deployments/${d.id}`, {
+        params: { ...vals, lot_mode: lotMode, fixed_lot: fixedLot, order_comment: orderComment, magic_number: magicNumber },
+        instruments,
+      });
       useStore.getState().pushToast({ level: r.ok ? "success" : "warning", title: r.ok ? `${d.strategy_label}: saved` : "Not saved",
         message: r.message ?? `Used from the next ${d.timeframe} close.` });
       if (!r.ok && r.message) setErrors([r.message]);
@@ -233,7 +475,12 @@ function DeploymentCard({ d }: { d: DeploymentInfo }) {
         <span className={`chip text-[10px] ${tone}`} title={d.state_reason}>{d.state.toUpperCase()}</span>
         <span className="chip border-white/15 text-[10px] text-slate-300">{d.timeframe}</span>
         <span className="text-[11.5px] text-slate-400">on {d.account_label}</span>
-        <span className={`num ml-auto text-sm ${d.today_pnl >= 0 ? "text-profit" : "text-loss"}`} title="Today's P/L (closed + open)">{d.today_pnl >= 0 ? "+" : ""}{usd(d.today_pnl)}</span>
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          <LotSizeToggle mode={lotMode} lot={fixedLot} disabled={savingLot} onChange={saveLot} />
+          <MagicNumberInput value={magicNumber} disabled={savingLot} onCommit={saveMagic} />
+          <OrderCommentInput value={orderComment} defaultValue={defaultComment} disabled={savingLot} onCommit={saveComment} />
+          <span className={`num ml-1 text-sm ${d.today_pnl >= 0 ? "text-profit" : "text-loss"}`} title="Today's P/L (closed + open)">{d.today_pnl >= 0 ? "+" : ""}{usd(d.today_pnl)}</span>
+        </div>
       </div>
       <div className="mt-1.5 text-[11.5px] text-slate-400">
         {d.instruments.join(", ")} · {openCount} open trade{openCount === 1 ? "" : "s"}
@@ -249,6 +496,23 @@ function DeploymentCard({ d }: { d: DeploymentInfo }) {
       {open && strat && (
         <div className="mt-3 space-y-3 border-t border-white/[0.06] pt-3">
           <div>
+            <div className="label mb-1">Order &amp; Execution</div>
+            <div className="grid grid-cols-1 gap-3 rounded-xl border border-white/10 bg-black/20 p-3 md:grid-cols-3">
+              <div>
+                <div className="mb-1 text-[11px] text-slate-400">Lot size</div>
+                <LotSizeToggle mode={lotMode} lot={fixedLot} disabled={savingLot} onChange={saveLot} />
+              </div>
+              <div>
+                <div className="mb-1 text-[11px] text-slate-400">Magic number</div>
+                <MagicNumberInput value={magicNumber} showLabel={false} disabled={savingLot} onCommit={saveMagic} />
+              </div>
+              <div>
+                <div className="mb-1 text-[11px] text-slate-400">Order comment</div>
+                <OrderCommentInput value={orderComment} defaultValue={defaultComment} showLabel={false} disabled={savingLot} onCommit={saveComment} />
+              </div>
+            </div>
+          </div>
+          <div>
             <div className="label mb-1">Instruments</div>
             <InstrumentPicker account={d.account_id} strategy={d.strategy} value={instruments} onChange={setInstruments} />
           </div>
@@ -258,7 +522,7 @@ function DeploymentCard({ d }: { d: DeploymentInfo }) {
           </div>
           {errors.length > 0 && <ul className="space-y-1 rounded-lg border border-loss/40 bg-loss/10 p-2.5 text-[12px] text-rose-200">{errors.map((e) => <li key={e}>• {e}</li>)}</ul>}
           <div className="flex justify-end gap-2">
-            {dirty && <button className="btn-ghost px-3 py-1.5 text-xs" onClick={() => { setVals(d.params); setInstruments(d.instruments); setErrors([]); }}>Revert</button>}
+            {dirty && <button className="btn-ghost px-3 py-1.5 text-xs" onClick={() => { setVals(numericParams(d.params, strat)); setInstruments(d.instruments); setErrors([]); }}>Revert</button>}
             <button className="btn-primary px-4 py-1.5 text-xs" disabled={!dirty || saving || errors.length > 0 || !instruments.length} onClick={save}>{saving ? "Saving…" : "Save"}</button>
           </div>
         </div>

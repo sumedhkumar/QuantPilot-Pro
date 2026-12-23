@@ -43,7 +43,7 @@ export function WhyThisTrade({ compact = false }: { compact?: boolean }) {
   }
   const s = cycle.setup;
   const d = cycle.decision;
-  const list = items(cycle, params?.displacement_mult ?? 1.2);
+  const list = items(cycle, Number(params?.displacement_mult ?? 1.2));
   const outcomeStyle = { taken: "text-profit border-profit/50 bg-profit/10", vetoed: "text-rose-300 border-loss/50 bg-loss/10",
     skipped: "text-amber-200 border-warn/50 bg-warn/10", error: "text-rose-300 border-loss/50 bg-loss/10", none: "text-slate-300 border-white/10" }[cycle.outcome];
   return (

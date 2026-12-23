@@ -41,8 +41,10 @@ class GuardianAgent(Agent):
         open_trades = len([p for p in positions if p.get("ours")])
         extra = svc.account_checks(ctx, positions)
         strat = ctx.plugin
+        lot_mode = str(ctx.params.get("lot_mode", "dynamic")).lower()
+        fixed_lot = float(ctx.params.get("fixed_lot", 0.01)) if lot_mode == "fixed" else None
         if strat.fixed_lot_test:  # the random test scalper's own (demo-only, minimum-lot) gate
-            return self._run_test(ctx, spec, bar_age, open_trades, extra)
+            return self._run_test(ctx, spec, bar_age, open_trades, extra, fixed_lot=fixed_lot)
         checks, vol, risk_amt = evaluate(
             svc.rules, gs,
             instrument=ctx.instrument, direction=setup.direction, entry=plan.entry_price, stop=plan.stop_loss,
@@ -50,7 +52,7 @@ class GuardianAgent(Agent):
             spread_points=ctx.spread_points, equity=ctx.equity, open_trades=open_trades,
             signal_id=setup.signal_id, level_key=f"{ctx.instrument}:{setup.level.name}", candle_hour_utc=hour,
             analyst_bias=decision.bias, spec=spec, tick_value=ctx.tick_value, tick_size=ctx.tick_size,
-            now=rt.clock(), live_price=live_price or None, bar_age_s=bar_age,
+            now=rt.clock(), live_price=live_price or None, bar_age_s=bar_age, fixed_lot=fixed_lot,
         )
         checks += extra
         if strat.demo_only:  # an extra gate on top of every AEGIS check, never instead of one
@@ -76,13 +78,13 @@ class GuardianAgent(Agent):
                            summary=f"APPROVED: all {len(checks)} checks passed. {vol} lots, risking ${risk_amt:,.2f} on {rt.label}.",
                            data={"checks": ctx.checks, "volume": vol, "risk_amount": risk_amt})
 
-    def _run_test(self, ctx: CycleContext, spec, bar_age, open_trades: int, extra: list[Check]) -> AgentResult:
+    def _run_test(self, ctx: CycleContext, spec, bar_age, open_trades: int, extra: list[Check], fixed_lot: float | None = None) -> AgentResult:
         """Random TEST scalper: fixed tiny lot, demo accounts only, one trade per symbol."""
         svc = ctx.services
         rt = ctx.account
         setup = ctx.setup
         assert setup is not None
-        wanted = float(ctx.params.get("lots", 0.0)) or spec.volume_min
+        wanted = fixed_lot if (fixed_lot is not None and fixed_lot > 0) else (float(ctx.params.get("lots", 0.0)) or spec.volume_min)
         vol = normalize_volume(max(wanted, spec.volume_min), spec.volume_min, spec.volume_step, spec.volume_max)
         env = rt.environment()
         account_mode = ACCOUNT_MODE.get(env or "", (env or "UNKNOWN").upper())
