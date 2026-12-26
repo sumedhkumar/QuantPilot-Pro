@@ -512,7 +512,7 @@ class MT5Bridge:
     # ================================================================ order flow
     def place_order(self, *, signal_id: str, instrument: str, direction: str, volume: float, sl: float,
                     tp1: float, tp2: float, cooldown_s: float = 60.0, extra_meta: Optional[dict] = None,
-                    cooldown_key: Optional[str] = None) -> OrderResult:
+                    cooldown_key: Optional[str] = None, comment: Optional[str] = None) -> OrderResult:
         """Place a Guardian-approved market order. Idempotent by signal_id."""
         sym = self.sym(instrument)
         if not self.available or not self.connected:
@@ -542,11 +542,12 @@ class MT5Bridge:
             if not ok:
                 self._emit_log("rejected", sym, None, None, price, vol, note)
                 return OrderResult(False, note, symbol=sym, price=price, volume=vol)
+            order_comment = _comment(comment.strip() if comment and comment.strip() else f"QP|{signal_id}")
             request = {
                 "action": self.mt5.TRADE_ACTION_DEAL, "symbol": sym, "volume": vol,
                 "type": self.mt5.ORDER_TYPE_BUY if buy else self.mt5.ORDER_TYPE_SELL,
                 "price": price, "sl": sl_v, "tp": tp_v, "deviation": self.deviation, "magic": self.magic,
-                "comment": _comment(f"QP|{signal_id}"), "type_time": self.mt5.ORDER_TIME_GTC,
+                "comment": order_comment, "type_time": self.mt5.ORDER_TIME_GTC,
             }
             if not self.db.claim_signal(signal_id, request):
                 prev = self.db.signal_order(signal_id) or {}
@@ -560,7 +561,7 @@ class MT5Bridge:
                 self._emit_log("order_failed", sym, code, None, price, vol, full, request)
                 return OrderResult(False, full, retcode=code, symbol=sym, price=price, volume=vol)
             fill_price = float(getattr(res, "price", 0.0) or price)
-            ticket = self._find_position_ticket(sym, signal_id) or int(getattr(res, "order", 0) or 0) or None
+            ticket = self._find_position_ticket(sym, signal_id, order_comment) or int(getattr(res, "order", 0) or 0) or None
             self.db.finish_signal(signal_id, "filled", code, msg, ticket, fill_price)
             self._last_order_ts[ckey] = time.time()
             self.meta[str(ticket)] = {"signal_id": signal_id, "instrument": instrument, "direction": direction,
@@ -572,10 +573,11 @@ class MT5Bridge:
             return OrderResult(True, f"Trade placed on MT5 · Ticket #{ticket}", retcode=code, ticket=ticket,
                                price=fill_price, volume=vol, symbol=sym)
 
-    def _find_position_ticket(self, sym: str, signal_id: str) -> Optional[int]:
+    def _find_position_ticket(self, sym: str, signal_id: str, order_comment: str = "") -> Optional[int]:
+        needle = order_comment or signal_id[:20]
         for _ in range(5):
             positions = self.mt5.positions_get(symbol=sym) or []
-            mine = [p for p in positions if p.magic == self.magic and signal_id[:20] in (p.comment or "")]
+            mine = [p for p in positions if p.magic == self.magic and needle in (p.comment or "")]
             if not mine:
                 mine = [p for p in positions if p.magic == self.magic]
             if mine:

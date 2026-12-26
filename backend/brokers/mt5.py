@@ -144,7 +144,8 @@ class MT5Adapter(BrokerAdapter):
         meta = {**(req.extra_meta or {}), "deployment_id": req.deployment_id, "strategy": req.strategy, "account_id": self.id}
         r = self.bridge.place_order(signal_id=req.signal_id, instrument=req.instrument, direction=req.direction,
                                     volume=req.volume, sl=req.sl, tp1=req.tp1, tp2=req.tp2, cooldown_s=req.cooldown_s,
-                                    extra_meta=meta, cooldown_key=f"{req.deployment_id}:{req.instrument}")
+                                    extra_meta=meta, cooldown_key=f"{req.deployment_id}:{req.instrument}",
+                                    comment=req.comment)
         return OrderResult(r.ok, r.message, position_id=str(r.ticket) if r.ticket else None, price=r.price, volume=r.volume,
                            symbol=r.symbol, duplicate=r.duplicate, retcode=r.retcode, ticket=r.ticket)
 

@@ -150,3 +150,15 @@ def test_paper_engine_stop_loss():
     eng.open(signal_id="y", instrument="XAUUSD", direction="SHORT", volume=0.5, price=2650.0, sl=2652.0, tp1=2646.0, tp2=2644.0)
     ev = eng.on_candle("XAUUSD", {"time": 1, "open": 2650, "high": 2652.5, "low": 2649, "close": 2652.2})
     assert ev[0]["type"] == "sl" and round(eng.balance, 2) == 9900.0
+
+
+def test_fixed_lot_sizing():
+    checks, vol, risk = _eval(fixed_lot=0.01)
+    assert checks["Position size"].passed and vol == 0.01 and risk == 2.0
+    assert "fixed" in checks["Position size"].detail
+    # Fixed lot that exceeds max_risk_per_trade_pct (2% of $10k = $200) is still vetoed
+    checks, vol, risk = _eval(fixed_lot=2.0)
+    assert not checks["Position size"].passed and vol == 2.0 and risk == 400.0
+    # Fixed lot below broker minimum (0.01) is vetoed
+    checks, vol, _ = _eval(fixed_lot=0.001)
+    assert not checks["Position size"].passed and vol == 0.0

@@ -105,7 +105,7 @@ export interface AccountInfo {
 }
 
 export interface DeploymentInfo {
-  id: string; strategy: string; account_id: string; instruments: string[]; params: Record<string, number>;
+  id: string; strategy: string; account_id: string; instruments: string[]; params: Record<string, number | string>;
   status: "active" | "stopped"; created_at?: number; updated_at?: number;
   strategy_label: string; account_label: string; broker: string; timeframe: string;
   state: "running" | "paused" | "stopped"; state_reason: string; open_positions: number; today_pnl: number;

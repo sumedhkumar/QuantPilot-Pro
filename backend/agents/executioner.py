@@ -19,10 +19,12 @@ class ExecutionerAgent(Agent):
             return AgentResult(agent=self.name, status=AgentStatus.SKIP, summary="Not approved by Guardian: nothing sent.")
         setup, plan = ctx.setup, ctx.decision.trade_plan
         meta, cooldown = ctx.plugin.order_meta(ctx.params)
+        default_comment = f"QP_{ctx.plugin.label}"
+        comment = str(ctx.params.get("order_comment") or default_comment).strip() or default_comment
         req = OrderRequest(signal_id=setup.signal_id, deployment_id=(ctx.deployment or {}).get("id", ""), strategy=ctx.strategy,
                            instrument=ctx.instrument, direction=setup.direction, volume=ctx.volume, sl=plan.stop_loss,
                            tp1=plan.take_profit_1, tp2=plan.take_profit_2, entry=plan.entry_price, cooldown_s=cooldown,
-                           extra_meta=meta, ts=setup.confirm_time)
+                           extra_meta=meta, ts=setup.confirm_time, comment=comment)
         res = svc.route_order(rt, req)
         ctx.execution = {"venue": rt.kind, "account_id": rt.id, "account_label": rt.label, **res.to_dict()}
         if not res.ok:

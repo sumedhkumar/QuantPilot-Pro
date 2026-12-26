@@ -234,12 +234,15 @@ def evaluate(
     now: Optional[float] = None,
     live_price: Optional[float] = None,
     bar_age_s: Optional[float] = None,
+    fixed_lot: Optional[float] = None,
 ) -> tuple[list[Check], float, float]:
     """Run every AEGIS check. Returns (checks, volume, risk_amount). Approved iff all checks pass.
 
     ``live_price`` (the price a market order would fill at: ask for LONG, bid for SHORT) and ``bar_age_s``
     (seconds since the confirmation bar closed) are passed on live data. They add the fresh-bar and
     price-drift checks, and the lot size is computed from the live price to the stop.
+    When ``fixed_lot`` is set, that lot size (normalized to the broker step/limits) is used instead of
+    dynamic risk-% sizing; the max risk per trade guardrail still applies.
     """
     now = now or time.time()
     spec = spec or SPECS[instrument]
@@ -307,10 +310,23 @@ def evaluate(
         if live_risk > 0:
             size_entry = live_price
 
-    risk_pct = min(rules.risk_per_trade_pct, rules.max_risk_per_trade_pct)
-    vol, risk_amt = lot_size(equity, risk_pct, size_entry, stop, spec, tick_value, tick_size)
-    checks.append(Check("Position size", vol > 0, f"{vol} lots risking ${risk_amt:,.2f} ({risk_pct}%)" if vol > 0 else "Stop too wide for minimum lot at this risk"))
-    if vol > 0 and equity > 0 and risk_amt / equity * 100 > rules.max_risk_per_trade_pct + 1e-6:
-        checks[-1] = Check("Position size", False, f"Minimum lot risks {risk_amt / equity * 100:.2f}% (> {rules.max_risk_per_trade_pct}%)")
+    if fixed_lot is not None and fixed_lot > 0:
+        dist = abs(size_entry - stop)
+        loss_per_lot = (dist / tick_size * tick_value) if (tick_value and tick_size) else (dist * spec.contract_size)
+        vol = normalize_volume(float(fixed_lot), spec.volume_min, spec.volume_step, spec.volume_max)
+        risk_amt = round(vol * loss_per_lot, 2) if vol > 0 and dist > 0 else 0.0
+        checks.append(Check(
+            "Position size",
+            vol > 0,
+            f"{vol} lots (fixed) risking ${risk_amt:,.2f}" if vol > 0 else f"Fixed lot {fixed_lot:g} is below broker minimum {spec.volume_min}",
+        ))
+        if vol > 0 and equity > 0 and risk_amt / equity * 100 > rules.max_risk_per_trade_pct + 1e-6:
+            checks[-1] = Check("Position size", False, f"Fixed lot {vol} risks {risk_amt / equity * 100:.2f}% (> {rules.max_risk_per_trade_pct}%)")
+    else:
+        risk_pct = min(rules.risk_per_trade_pct, rules.max_risk_per_trade_pct)
+        vol, risk_amt = lot_size(equity, risk_pct, size_entry, stop, spec, tick_value, tick_size)
+        checks.append(Check("Position size", vol > 0, f"{vol} lots risking ${risk_amt:,.2f} ({risk_pct}%)" if vol > 0 else "Stop too wide for minimum lot at this risk"))
+        if vol > 0 and equity > 0 and risk_amt / equity * 100 > rules.max_risk_per_trade_pct + 1e-6:
+            checks[-1] = Check("Position size", False, f"Minimum lot risks {risk_amt / equity * 100:.2f}% (> {rules.max_risk_per_trade_pct}%)")
 
     return checks, vol, risk_amt

@@ -74,7 +74,7 @@ def test_pipeline_places_random_test_trade_with_tp_sl_and_closes_at_max_hold(tmp
     ctx = e.run_pipeline(dep, "XAUUSD")
     assert ctx.outcome == "taken", [(r.agent, r.summary) for r in ctx.trace]
     req = [r for r in mt5.sent if "position" not in r][-1]
-    assert req["volume"] == 0.01 and req["sl"] and req["tp"] and req["comment"].startswith("QP|TEST-XAUUSD")
+    assert req["volume"] == 0.01 and req["sl"] and req["tp"] and req["comment"].startswith("QP_Test")
     # one trade per symbol: the next cycle waits while the test trade is open
     ctx2 = e.run_pipeline(dep, "XAUUSD")
     assert ctx2.outcome != "taken" and any("waiting" in r.summary for r in ctx2.trace)
@@ -102,3 +102,12 @@ def test_real_account_never_runs_test_scalper(tmp_path):
     e.deployments[dep["id"]] = dep
     ctx = e.run_pipeline("dep-forced", "XAUUSD")
     assert ctx.outcome == "vetoed" and not [r for r in mt5.sent if "position" not in r]
+
+
+def test_fixed_lot_cannot_exceed_the_test_scalper_cap(tmp_path):
+    mt5 = FakeMT5Bars()
+    e = _desk(tmp_path, mt5)
+    res = e.create_deployment(TEST, "mt5-main", ["XAUUSD"], {"lot_mode": "fixed", "fixed_lot": 1000})
+    assert res["ok"], res
+    ctx = e.run_pipeline(res["deployment"]["id"], "XAUUSD")
+    assert ctx.outcome == "taken" and mt5.sent[-1]["volume"] == 1.0
