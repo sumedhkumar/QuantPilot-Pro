@@ -198,53 +198,6 @@ function OrderCommentInput({
   );
 }
 
-function MagicNumberInput({
-  value,
-  disabled,
-  showLabel = true,
-  onCommit,
-}: {
-  value: number;
-  disabled?: boolean;
-  showLabel?: boolean;
-  onCommit: (next: number) => void;
-}) {
-  const [draft, setDraft] = useState(String(value));
-  useEffect(() => { setDraft(String(value)); }, [value]);
-
-  const commit = () => {
-    const parsed = Math.trunc(Number(draft));
-    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 2147483647) {
-      setDraft(String(value));
-      useStore.getState().pushToast({ level: "warning", title: "Invalid magic number", message: "Enter a whole number between 1 and 2147483647." });
-      return;
-    }
-    setDraft(String(parsed));
-    if (parsed !== value) onCommit(parsed);
-  };
-
-  return (
-    <label className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-black/30 px-2.5 py-1 focus-within:border-cyan-400/60">
-      {showLabel && <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Magic</span>}
-      <input
-        type="number"
-        min={1}
-        max={2147483647}
-        step={1}
-        disabled={disabled}
-        value={draft}
-        placeholder="20260101"
-        aria-label="Magic number"
-        title="MT5 Magic number (identifies which strategy/EA placed the order)"
-        onChange={(e) => setDraft(e.target.value)}
-        onBlur={commit}
-        onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
-        className="num w-20 bg-transparent py-0.5 text-[11.5px] text-slate-100 placeholder:text-slate-500 outline-none disabled:opacity-40"
-      />
-    </label>
-  );
-}
-
 function numericParams(params: Record<string, number | string>, strat?: StrategyInfo): Record<string, number> {
   const out: Record<string, number> = {};
   for (const [k, v] of Object.entries(params)) {
@@ -268,14 +221,13 @@ export function DeploymentDialog({ open, onClose }: { open: boolean; onClose: ()
   const [lotMode, setLotMode] = useState<"fixed" | "dynamic">("dynamic");
   const [fixedLot, setFixedLot] = useState<number>(0.01);
   const [orderComment, setOrderComment] = useState<string>("");
-  const [magicNumber, setMagicNumber] = useState<number>(20260101);
   const [errors, setErrors] = useState<string[]>([]);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const strat = strategies.find((s) => s.key === strategy);
   const acc = accounts.find((a) => a.id === account);
   useEffect(() => {
     if (!open) return;
-    setStep(0); setStrategy(""); setAccount((accounts.find((a) => a.enabled && a.broker === "paper") ?? accounts.find((a) => a.enabled))?.id ?? ""); setInstruments([]); setVals({}); setLotMode("dynamic"); setFixedLot(0.01); setOrderComment(""); setMagicNumber(20260101); setErrors([]); setMsg(null);
+    setStep(0); setStrategy(""); setAccount((accounts.find((a) => a.enabled && a.broker === "paper") ?? accounts.find((a) => a.enabled))?.id ?? ""); setInstruments([]); setVals({}); setLotMode("dynamic"); setFixedLot(0.01); setOrderComment(""); setErrors([]); setMsg(null);
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (strat) { setVals(strat.values); setOrderComment(`QP_${strat.label}`); } setInstruments([]); }, [strategy]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { setInstruments([]); }, [account]);
@@ -291,7 +243,7 @@ export function DeploymentDialog({ open, onClose }: { open: boolean; onClose: ()
     onClose();
     requestSwitch({
       stop: stopOthers ? sameAccountActive.map((d) => d.id) : [],
-      start: { strategy: strat.key, account_id: acc.id, instruments, params: { ...vals, lot_mode: lotMode, fixed_lot: fixedLot, order_comment: orderComment.trim() || `QP_${strat.label}`, magic_number: magicNumber } },
+      start: { strategy: strat.key, account_id: acc.id, instruments, params: { ...vals, lot_mode: lotMode, fixed_lot: fixedLot, order_comment: orderComment.trim() || `QP_${strat.label}` } },
       title: stopOthers ? "Switch strategy" : `Activate ${strat.label}`,
     });
   };
@@ -355,7 +307,6 @@ export function DeploymentDialog({ open, onClose }: { open: boolean; onClose: ()
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <LotSizeToggle mode={lotMode} lot={fixedLot} onChange={(m, l) => { setLotMode(m); setFixedLot(l); }} />
-              <MagicNumberInput value={magicNumber} onCommit={setMagicNumber} />
               <OrderCommentInput value={orderComment || `QP_${strat.label}`} defaultValue={`QP_${strat.label}`} onCommit={setOrderComment} />
             </div>
           </div>
@@ -392,7 +343,6 @@ function DeploymentCard({ d }: { d: DeploymentInfo }) {
   const fixedLot = typeof d.params.fixed_lot === "number" && d.params.fixed_lot > 0 ? d.params.fixed_lot : 0.01;
   const defaultComment = `QP_${d.strategy_label}`;
   const orderComment = typeof d.params.order_comment === "string" && d.params.order_comment.trim() ? d.params.order_comment : defaultComment;
-  const magicNumber = typeof d.params.magic_number === "number" && d.params.magic_number > 0 ? d.params.magic_number : 20260101;
   const [open, setOpen] = useState(false);
   const [vals, setVals] = useState<Record<string, number>>(() => numericParams(d.params, strat));
   const [instruments, setInstruments] = useState<string[]>(d.instruments);
@@ -413,7 +363,7 @@ function DeploymentCard({ d }: { d: DeploymentInfo }) {
     setSavingLot(true);
     try {
       const r = await patch<{ ok: boolean; message?: string }>(`/api/deployments/${d.id}`, {
-        params: { ...d.params, lot_mode: nextMode, fixed_lot: nextLot, order_comment: orderComment, magic_number: magicNumber },
+        params: { ...d.params, lot_mode: nextMode, fixed_lot: nextLot, order_comment: orderComment },
       });
       useStore.getState().pushToast({
         level: r.ok ? "success" : "warning",
@@ -428,7 +378,7 @@ function DeploymentCard({ d }: { d: DeploymentInfo }) {
     setSavingLot(true);
     try {
       const r = await patch<{ ok: boolean; message?: string }>(`/api/deployments/${d.id}`, {
-        params: { ...d.params, lot_mode: lotMode, fixed_lot: fixedLot, order_comment: nextComment, magic_number: magicNumber },
+        params: { ...d.params, lot_mode: lotMode, fixed_lot: fixedLot, order_comment: nextComment },
       });
       useStore.getState().pushToast({
         level: r.ok ? "success" : "warning",
@@ -437,24 +387,11 @@ function DeploymentCard({ d }: { d: DeploymentInfo }) {
       });
     } catch { /* toast */ } finally { setSavingLot(false); }
   };
-  const saveMagic = async (nextMagic: number) => {
-    setSavingLot(true);
-    try {
-      const r = await patch<{ ok: boolean; message?: string }>(`/api/deployments/${d.id}`, {
-        params: { ...d.params, lot_mode: lotMode, fixed_lot: fixedLot, order_comment: orderComment, magic_number: nextMagic },
-      });
-      useStore.getState().pushToast({
-        level: r.ok ? "success" : "warning",
-        title: r.ok ? `${d.strategy_label}: magic number updated` : "Not saved",
-        message: r.ok ? `MT5 magic number set to ${nextMagic}.` : (r.message ?? "Could not update magic number."),
-      });
-    } catch { /* toast */ } finally { setSavingLot(false); }
-  };
   const save = async () => {
     setSaving(true);
     try {
       const r = await patch<{ ok: boolean; message?: string }>(`/api/deployments/${d.id}`, {
-        params: { ...vals, lot_mode: lotMode, fixed_lot: fixedLot, order_comment: orderComment, magic_number: magicNumber },
+        params: { ...vals, lot_mode: lotMode, fixed_lot: fixedLot, order_comment: orderComment },
         instruments,
       });
       useStore.getState().pushToast({ level: r.ok ? "success" : "warning", title: r.ok ? `${d.strategy_label}: saved` : "Not saved",
@@ -477,7 +414,6 @@ function DeploymentCard({ d }: { d: DeploymentInfo }) {
         <span className="text-[11.5px] text-slate-400">on {d.account_label}</span>
         <div className="ml-auto flex flex-wrap items-center gap-2">
           <LotSizeToggle mode={lotMode} lot={fixedLot} disabled={savingLot} onChange={saveLot} />
-          <MagicNumberInput value={magicNumber} disabled={savingLot} onCommit={saveMagic} />
           <OrderCommentInput value={orderComment} defaultValue={defaultComment} disabled={savingLot} onCommit={saveComment} />
           <span className={`num ml-1 text-sm ${d.today_pnl >= 0 ? "text-profit" : "text-loss"}`} title="Today's P/L (closed + open)">{d.today_pnl >= 0 ? "+" : ""}{usd(d.today_pnl)}</span>
         </div>
@@ -497,14 +433,10 @@ function DeploymentCard({ d }: { d: DeploymentInfo }) {
         <div className="mt-3 space-y-3 border-t border-white/[0.06] pt-3">
           <div>
             <div className="label mb-1">Order &amp; Execution</div>
-            <div className="grid grid-cols-1 gap-3 rounded-xl border border-white/10 bg-black/20 p-3 md:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 rounded-xl border border-white/10 bg-black/20 p-3 md:grid-cols-2">
               <div>
                 <div className="mb-1 text-[11px] text-slate-400">Lot size</div>
                 <LotSizeToggle mode={lotMode} lot={fixedLot} disabled={savingLot} onChange={saveLot} />
-              </div>
-              <div>
-                <div className="mb-1 text-[11px] text-slate-400">Magic number</div>
-                <MagicNumberInput value={magicNumber} showLabel={false} disabled={savingLot} onCommit={saveMagic} />
               </div>
               <div>
                 <div className="mb-1 text-[11px] text-slate-400">Order comment</div>
