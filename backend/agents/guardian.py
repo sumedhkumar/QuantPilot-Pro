@@ -85,6 +85,7 @@ class GuardianAgent(Agent):
         setup = ctx.setup
         assert setup is not None
         wanted = fixed_lot if (fixed_lot is not None and fixed_lot > 0) else (float(ctx.params.get("lots", 0.0)) or spec.volume_min)
+        wanted = min(wanted, 1.0)  # a fixed lot must not lift the test scalper above its own 1.0-lot cap
         vol = normalize_volume(max(wanted, spec.volume_min), spec.volume_min, spec.volume_step, spec.volume_max)
         env = rt.environment()
         account_mode = ACCOUNT_MODE.get(env or "", (env or "UNKNOWN").upper())
