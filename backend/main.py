@@ -86,6 +86,14 @@ async def state() -> dict:
     return await asyncio.to_thread(eng().state)
 
 
+@app.get("/api/session")
+async def session() -> dict:
+    from .core.indicators import session_info
+
+    e = eng()
+    return session_info(datetime.fromtimestamp(e.clock(), tz=timezone.utc))
+
+
 @app.get("/api/candles")
 async def candles(instrument: str = "XAUUSD", n: int = 400, source: Optional[str] = None, tf: str = "M5") -> dict:
     e = eng()
@@ -249,6 +257,7 @@ class DeploymentBody(BaseModel):
 
 
 class DeploymentPatch(BaseModel):
+    account_id: Optional[str] = None
     instruments: Optional[list[str]] = None
     params: Optional[dict[str, Any]] = None
 
@@ -277,7 +286,7 @@ async def create_deployment(body: DeploymentBody) -> dict:
 
 @app.patch("/api/deployments/{dep_id}")
 async def update_deployment(dep_id: str, body: DeploymentPatch) -> dict:
-    return await asyncio.to_thread(eng().update_deployment, dep_id, body.instruments, body.params)
+    return await asyncio.to_thread(eng().update_deployment, dep_id, body.instruments, body.params, body.account_id)
 
 
 @app.get("/api/deployments/{dep_id}/positions")
@@ -335,6 +344,38 @@ async def update_settings(body: SettingsBody) -> dict:
     payload = {"rules": e.rules.to_dict(), "strategies": e.strategy_catalog()}
     hub.emit("settings", payload)
     return {"ok": True, "errors": [], **payload}
+
+
+class AiConfigBody(BaseModel):
+    mode: Optional[str] = None
+    provider: Optional[str] = None
+    api_key: Optional[str] = None
+    clear_key: bool = False
+    model: Optional[str] = None
+    base_url: Optional[str] = None
+    timeout_s: Optional[float] = None
+    activate: bool = True
+    prompt: Optional[str] = None
+
+
+@app.get("/api/ai-config")
+async def get_ai_config() -> dict:
+    return await asyncio.to_thread(eng().get_ai_config)
+
+
+@app.put("/api/ai-config")
+async def update_ai_config(body: AiConfigBody) -> dict:
+    return await asyncio.to_thread(eng().update_ai_config, body.model_dump())
+
+
+@app.post("/api/ai-config/connect")
+async def test_ai_connection(body: AiConfigBody) -> dict:
+    return await asyncio.to_thread(eng().test_ai_connection, body.model_dump())
+
+
+@app.post("/api/ai-config/test")
+async def test_ai_config(body: AiConfigBody) -> dict:
+    return await asyncio.to_thread(eng().test_ai_config, body.model_dump())
 
 
 class KillBody(BaseModel):

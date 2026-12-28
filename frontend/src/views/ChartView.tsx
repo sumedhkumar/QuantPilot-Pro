@@ -75,6 +75,7 @@ function SourcePicker() {
   useEffect(() => { if (!tfs.includes(tf)) set({ chartTf: "M5" }); }, [source]); // eslint-disable-line react-hooks/exhaustive-deps
   return (
     <div className="ml-auto flex items-center gap-1.5 text-xs">
+      <span className="text-[11px] text-slate-400">Source:</span>
       <select aria-label="Price source" value={source} onChange={(e) => set({ chartSource: e.target.value })}
         className="input w-auto py-1 text-xs [&>option]:bg-slate-900">
         <option value="demo">Demo data</option>

@@ -1,7 +1,7 @@
 export type AgentName = "Scout" | "Cartographer" | "Hunter" | "Analyst" | "Guardian" | "Executioner" | "Chronicler";
 export type AgentStatus = "ok" | "skip" | "veto" | "error";
 export type Instrument = string;
-export type ViewId = "constellation" | "chart" | "signals" | "backtest" | "journal" | "settings";
+export type ViewId = "constellation" | "monitor" | "chart" | "signals" | "backtest" | "journal" | "settings";
 
 export interface AgentResult {
   agent: AgentName;

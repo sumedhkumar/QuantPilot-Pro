@@ -227,7 +227,8 @@ export function DeploymentDialog({ open, onClose }: { open: boolean; onClose: ()
   const acc = accounts.find((a) => a.id === account);
   useEffect(() => {
     if (!open) return;
-    setStep(0); setStrategy(""); setAccount((accounts.find((a) => a.enabled && a.broker === "paper") ?? accounts.find((a) => a.enabled))?.id ?? ""); setInstruments([]); setVals({}); setLotMode("dynamic"); setFixedLot(0.01); setOrderComment(""); setErrors([]); setMsg(null);
+    const enabled = accounts.filter((a) => a.enabled);
+    setStep(0); setStrategy(""); setAccount(enabled.length === 1 ? enabled[0].id : ""); setInstruments([]); setVals({}); setLotMode("dynamic"); setFixedLot(0.01); setOrderComment(""); setErrors([]); setMsg(null);
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (strat) { setVals(strat.values); setOrderComment(`QP_${strat.label}`); } setInstruments([]); }, [strategy]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { setInstruments([]); }, [account]);
@@ -337,6 +338,7 @@ export function DeploymentDialog({ open, onClose }: { open: boolean; onClose: ()
 
 function DeploymentCard({ d }: { d: DeploymentInfo }) {
   const strat = useStore((s) => s.strategyInfo.find((x) => x.key === d.strategy));
+  const accounts = useStore((s) => s.accounts);
   const beginner = useStore((s) => s.beginner);
   const openCount = useStore((s) => s.positions.filter((p) => p.deployment_id === d.id).length);
   const lotMode: "fixed" | "dynamic" = d.params.lot_mode === "fixed" ? "fixed" : "dynamic";
@@ -344,6 +346,7 @@ function DeploymentCard({ d }: { d: DeploymentInfo }) {
   const defaultComment = `QP_${d.strategy_label}`;
   const orderComment = typeof d.params.order_comment === "string" && d.params.order_comment.trim() ? d.params.order_comment : defaultComment;
   const [open, setOpen] = useState(false);
+  const [accountId, setAccountId] = useState<string>(d.account_id);
   const [vals, setVals] = useState<Record<string, number>>(() => numericParams(d.params, strat));
   const [instruments, setInstruments] = useState<string[]>(d.instruments);
   const [errors, setErrors] = useState<string[]>([]);
@@ -352,13 +355,13 @@ function DeploymentCard({ d }: { d: DeploymentInfo }) {
   const baseParams = numericParams(d.params, strat);
   const pKey = JSON.stringify(baseParams);
   const iKey = d.instruments.join(",");
-  useEffect(() => { setVals(numericParams(d.params, strat)); setInstruments(d.instruments); setErrors([]); }, [pKey, iKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { setAccountId(d.account_id); setVals(numericParams(d.params, strat)); setInstruments(d.instruments); setErrors([]); }, [d.account_id, pKey, iKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const dv = useDebounced(vals, 300);
   useEffect(() => {
     if (!open || JSON.stringify(dv) === pKey) return;
     put<{ ok: boolean; errors: string[] }>("/api/settings", { strategy: d.strategy, params: dv, validate_only: true }).then((x) => setErrors(x.errors)).catch(() => undefined);
   }, [dv]); // eslint-disable-line react-hooks/exhaustive-deps
-  const dirty = JSON.stringify(vals) !== pKey || instruments.join(",") !== iKey;
+  const dirty = accountId !== d.account_id || JSON.stringify(vals) !== pKey || instruments.join(",") !== iKey;
   const saveLot = async (nextMode: "fixed" | "dynamic", nextLot: number) => {
     setSavingLot(true);
     try {
@@ -391,6 +394,7 @@ function DeploymentCard({ d }: { d: DeploymentInfo }) {
     setSaving(true);
     try {
       const r = await patch<{ ok: boolean; message?: string }>(`/api/deployments/${d.id}`, {
+        account_id: accountId,
         params: { ...vals, lot_mode: lotMode, fixed_lot: fixedLot, order_comment: orderComment },
         instruments,
       });
@@ -445,8 +449,24 @@ function DeploymentCard({ d }: { d: DeploymentInfo }) {
             </div>
           </div>
           <div>
+            <div className="label mb-1">Account</div>
+            <select
+              className="input py-1.5 disabled:opacity-40"
+              disabled={d.status === "active"}
+              value={accountId}
+              onChange={(e) => setAccountId(e.target.value)}
+            >
+              {accounts.map((a) => (
+                <option key={a.id} value={a.id} disabled={!a.enabled || (strat?.demo_only && a.real_money)}>
+                  {a.label} ({a.env_label}){!a.enabled ? " — Disabled" : ""}
+                </option>
+              ))}
+            </select>
+            {d.status === "active" && <div className="mt-1 text-[11px] text-slate-400">Stop this strategy first to switch its account.</div>}
+          </div>
+          <div>
             <div className="label mb-1">Instruments</div>
-            <InstrumentPicker account={d.account_id} strategy={d.strategy} value={instruments} onChange={setInstruments} />
+            <InstrumentPicker account={accountId} strategy={d.strategy} value={instruments} onChange={setInstruments} />
           </div>
           <div>
             <div className="label mb-1">Settings</div>
@@ -454,7 +474,7 @@ function DeploymentCard({ d }: { d: DeploymentInfo }) {
           </div>
           {errors.length > 0 && <ul className="space-y-1 rounded-lg border border-loss/40 bg-loss/10 p-2.5 text-[12px] text-rose-200">{errors.map((e) => <li key={e}>• {e}</li>)}</ul>}
           <div className="flex justify-end gap-2">
-            {dirty && <button className="btn-ghost px-3 py-1.5 text-xs" onClick={() => { setVals(numericParams(d.params, strat)); setInstruments(d.instruments); setErrors([]); }}>Revert</button>}
+            {dirty && <button className="btn-ghost px-3 py-1.5 text-xs" onClick={() => { setAccountId(d.account_id); setVals(numericParams(d.params, strat)); setInstruments(d.instruments); setErrors([]); }}>Revert</button>}
             <button className="btn-primary px-4 py-1.5 text-xs" disabled={!dirty || saving || errors.length > 0 || !instruments.length} onClick={save}>{saving ? "Saving…" : "Save"}</button>
           </div>
         </div>

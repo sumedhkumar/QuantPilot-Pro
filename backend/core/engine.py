@@ -35,7 +35,15 @@ from .demo_data import DemoFeed, demo_supported
 from .events import EventHub
 from .indicators import session_for, session_info
 from .instruments import builtin_catalog, get_spec, quote_to_usd
-from .llm import build_llm
+from .llm import (
+    AI_PROVIDERS,
+    LLMError,
+    PROVIDER_MAP,
+    _env_for,
+    build_client_for_provider,
+    build_llm_from_ai_config,
+    list_models_for_provider,
+)
 from .models import AgentStatus
 from .mt5_client import MT5Bridge
 from .power import keep_awake
@@ -159,7 +167,7 @@ class Engine:
                                 path=settings.mt5_path, magic=settings.mt5_magic, deviation=settings.mt5_deviation,
                                 mt5_module=mt5_module, allow_live_env=self.live_env_on("mt5"),
                                 on_event=lambda kind, payload: self.hub.emit(kind, payload))
-        self.analyst = AnalystAgent(build_llm(settings))
+        self.analyst = AnalystAgent(build_llm_from_ai_config(self.db.kv_get("ai_config", None), settings))
         self.agents = [ScoutAgent(), CartographerAgent(), HunterAgent(), self.analyst, GuardianAgent(),
                        ExecutionerAgent(), ChroniclerAgent()]
         self.accounts: dict[str, AccountRuntime] = {}
@@ -1318,15 +1326,19 @@ class Engine:
             self.toast("success", f"{strat.label} ON", f"{rt.label} · {', '.join(dep['instruments'])}.{note}")
         return f"{strat.label} is active on {rt.label}.{note}"
 
-    def update_deployment(self, dep_id: str, instruments: Optional[list[str]] = None, params: Optional[dict] = None) -> dict:
+    def update_deployment(self, dep_id: str, instruments: Optional[list[str]] = None, params: Optional[dict] = None,
+                          account_id: Optional[str] = None) -> dict:
         d = self.deployments.get(dep_id)
         if d is None:
             return {"ok": False, "message": "Strategy deployment not found."}
+        target_account = account_id if account_id is not None else d["account_id"]
+        if target_account != d["account_id"] and d["status"] == "active":
+            return {"ok": False, "message": "Stop the strategy before switching its account."}
         inst = list(dict.fromkeys(instruments)) if instruments is not None else d["instruments"]
-        err, coerced = self._validate_deployment(d["strategy"], d["account_id"], inst, {**d.get("params", {}), **(params or {})}, dep_id)
+        err, coerced = self._validate_deployment(d["strategy"], target_account, inst, {**d.get("params", {}), **(params or {})}, dep_id)
         if err:
             return {"ok": False, "message": err}
-        d.update({"instruments": inst, "params": coerced})
+        d.update({"account_id": target_account, "instruments": inst, "params": coerced})
         self.db.save_deployment(d)
         self._ensure_demo_markets()
         self._emit_deployments()
@@ -1568,6 +1580,140 @@ class Engine:
                     if i not in seen:
                         seen.append(i)
         return seen or list(INSTRUMENTS)
+
+    def get_ai_config(self) -> dict:
+        cfg = self.db.kv_get("ai_config", None) or {}
+        mode = str(cfg.get("mode") or ("none" if self.settings.ai_provider == "none" else "auto")).lower()
+        if mode not in ("auto", "none"):
+            mode = "auto"
+        providers_cfg = cfg.get("providers") or {}
+        default_timeout = float(self.settings.analyst_timeout_s)
+        providers_out = []
+        for meta in AI_PROVIDERS:
+            pid = meta["id"]
+            saved = providers_cfg.get(pid) or {}
+            env_key, env_model, env_base = _env_for(pid, self.settings)
+            saved_key = str(saved.get("api_key") or "").strip()
+            has_key = bool(saved_key or env_key)
+            key_source = "saved" if saved_key else ("env" if env_key else "none")
+            providers_out.append({
+                "id": pid,
+                "label": meta["label"],
+                "desc": meta["desc"],
+                "models": meta["models"],
+                "default_model": meta["default_model"],
+                "default_base_url": meta["default_base_url"],
+                "model": str(saved.get("model") or "").strip() or env_model,
+                "base_url": str(saved.get("base_url") or "").strip().rstrip("/") or env_base,
+                "timeout_s": float(saved.get("timeout_s") or default_timeout),
+                "has_key": has_key,
+                "key_source": key_source,
+                "allow_empty_key": meta["allow_empty_key"],
+            })
+        active_id = self.analyst.client.mode if self.analyst.client else "none"
+        return {
+            "mode": mode,
+            "active_provider": cfg.get("active_provider") or active_id,
+            "active_label": self.analyst.label,
+            "active_model": self.analyst.model,
+            "analyst_mode": self.analyst.mode,
+            "providers": providers_out,
+        }
+
+    def update_ai_config(self, payload: dict) -> dict:
+        cfg = dict(self.db.kv_get("ai_config", None) or {})
+        providers_cfg = dict(cfg.get("providers") or {})
+        mode = str(payload.get("mode") or cfg.get("mode") or "auto").strip().lower()
+        if mode not in ("auto", "none"):
+            return {"ok": False, "message": "Mode must be 'auto' or 'none'."}
+        cfg["mode"] = mode
+
+        pid = str(payload.get("provider") or "").strip().lower()
+        if pid:
+            if pid not in PROVIDER_MAP:
+                return {"ok": False, "message": f"Unknown AI provider {pid!r}."}
+            meta = PROVIDER_MAP[pid]
+            prev = dict(providers_cfg.get(pid) or {})
+            if payload.get("clear_key"):
+                prev.pop("api_key", None)
+            elif payload.get("api_key") is not None and str(payload["api_key"]).strip():
+                prev["api_key"] = str(payload["api_key"]).strip()
+            if payload.get("model") is not None:
+                prev["model"] = str(payload["model"]).strip() or meta["default_model"]
+            if payload.get("base_url") is not None:
+                prev["base_url"] = str(payload["base_url"]).strip().rstrip("/") or meta["default_base_url"]
+            if payload.get("timeout_s") is not None:
+                try:
+                    t = float(payload["timeout_s"])
+                except (TypeError, ValueError):
+                    return {"ok": False, "message": "Timeout must be a number."}
+                if not (1 <= t <= 300):
+                    return {"ok": False, "message": "Timeout must be between 1 and 300 seconds."}
+                prev["timeout_s"] = t
+            providers_cfg[pid] = prev
+            if payload.get("activate", True) and mode != "none":
+                cfg["active_provider"] = pid
+
+        cfg["providers"] = providers_cfg
+        self.db.kv_set("ai_config", cfg)
+        client = build_llm_from_ai_config(cfg, self.settings)
+        self.analyst.set_client(client)
+        self.hub.emit("settings", {
+            "analyst_mode": self.analyst.mode,
+            "model": self.analyst.model,
+            "ai_provider": self.analyst.label,
+        })
+        return {"ok": True, **self.get_ai_config()}
+
+    def test_ai_connection(self, payload: dict) -> dict:
+        pid = str(payload.get("provider") or "").strip().lower()
+        if pid not in PROVIDER_MAP:
+            return {"ok": False, "models": [], "message": f"Unknown AI provider {pid!r}."}
+        meta = PROVIDER_MAP[pid]
+        cfg = self.db.kv_get("ai_config", None) or {}
+        saved = (cfg.get("providers") or {}).get(pid) or {}
+        env_key, _, env_base = _env_for(pid, self.settings)
+        key = str(payload.get("api_key") or "").strip() or str(saved.get("api_key") or "").strip() or env_key
+        base_url = str(payload.get("base_url") or "").strip().rstrip("/") or str(saved.get("base_url") or "").strip().rstrip("/") or env_base
+        t0 = time.monotonic()
+        models, err = list_models_for_provider(pid, key, base_url)
+        ms = int((time.monotonic() - t0) * 1000)
+        if err:
+            return {"ok": False, "models": [], "message": err}
+        return {"ok": True, "models": models, "latency_ms": ms,
+                "message": f"Connected to {meta['label']} ({len(models)} models loaded) in {ms} ms."}
+
+    def test_ai_config(self, payload: dict) -> dict:
+        pid = str(payload.get("provider") or "").strip().lower()
+        if pid not in PROVIDER_MAP:
+            return {"ok": False, "message": f"Unknown AI provider {pid!r}."}
+        meta = PROVIDER_MAP[pid]
+        cfg = self.db.kv_get("ai_config", None) or {}
+        saved = (cfg.get("providers") or {}).get(pid) or {}
+        env_key, env_model, env_base = _env_for(pid, self.settings)
+        key = str(payload.get("api_key") or "").strip() or str(saved.get("api_key") or "").strip() or env_key
+        if not key and not meta["allow_empty_key"]:
+            return {"ok": False, "message": f"Enter an API key for {meta['label']} first."}
+        model = str(payload.get("model") or "").strip() or str(saved.get("model") or "").strip() or env_model
+        base_url = str(payload.get("base_url") or "").strip().rstrip("/") or str(saved.get("base_url") or "").strip().rstrip("/") or env_base
+        prompt = str(payload.get("prompt") or "hi").strip() or "hi"
+        try:
+            timeout_s = float(payload.get("timeout_s") or saved.get("timeout_s") or self.settings.analyst_timeout_s)
+        except (TypeError, ValueError):
+            timeout_s = float(self.settings.analyst_timeout_s)
+        client = build_client_for_provider(pid, key, model, base_url, min(timeout_s, 30.0))
+        if client is None:
+            return {"ok": False, "message": f"Could not initialize {meta['label']}."}
+        t0 = time.monotonic()
+        try:
+            reply = client.complete("You are a helpful assistant. Reply briefly.", [{"role": "user", "content": prompt}],
+                                    max_tokens=64, json_mode=False)
+        except LLMError as exc:
+            return {"ok": False, "message": f"{meta['label']} response failed: {exc}"}
+        ms = int((time.monotonic() - t0) * 1000)
+        clean_reply = (reply or "").strip()
+        return {"ok": True, "latency_ms": ms, "reply": clean_reply,
+                "message": f"Response from {meta['label']} ({model}) in {ms} ms."}
 
     def state(self) -> dict:
         focus = next((rt for rt in self.accounts.values() if rt.enabled), None)

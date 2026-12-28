@@ -95,6 +95,9 @@ class AnalystAgent(Agent):
     role = "AI judge"
 
     def __init__(self, client: Optional[LLMClient] = None) -> None:
+        self.set_client(client)
+
+    def set_client(self, client: Optional[LLMClient] = None) -> None:
         self.client = client
         self.model = getattr(client, "model", "rules")
         self.role = f"AI judge ({client.label})" if client else "Rule-based judge"

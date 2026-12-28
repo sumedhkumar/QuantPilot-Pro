@@ -10,6 +10,7 @@ export const DOCK_ITEMS: { id: ViewId | "support"; label: string; icon: string }
   { id: "backtest", label: "Backtest", icon: "🧪" },
   { id: "journal", label: "Journal", icon: "📓" },
   { id: "settings", label: "Settings", icon: "⚙" },
+  { id: "monitor", label: "Monitor", icon: "📡" },
   { id: "support", label: "Support creator", icon: "❤" },
 ];
 

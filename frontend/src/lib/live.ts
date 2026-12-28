@@ -27,7 +27,11 @@ export async function loadState(): Promise<void> {
   const accounts = (d.accounts ?? []) as AccountInfo[];
   const s = S();
   const focus = s.focusAccount && accounts.some((a) => a.id === s.focusAccount) ? s.focusAccount : null;
-  const source = s.chartSource === "demo" || accounts.some((a) => a.id === s.chartSource) ? s.chartSource : "demo";
+  const liveFeed = accounts.find((a) => a.enabled && a.broker === "mt5" && a.connected)
+    ?? accounts.find((a) => a.enabled && a.broker !== "paper" && a.connected);
+  const source = !s.loaded && s.chartSource === "demo" && liveFeed
+    ? liveFeed.id
+    : (s.chartSource === "demo" || accounts.some((a) => a.id === s.chartSource) ? s.chartSource : "demo");
   s.set({
     loaded: true,
     mode: d.mode, banner: d.banner ?? null, analystMode: d.analyst_mode, model: d.model, aiProvider: d.ai_provider ?? "Rules",

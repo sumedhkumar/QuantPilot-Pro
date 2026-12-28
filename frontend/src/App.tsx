@@ -21,6 +21,7 @@ import { SwitchStrategyModal } from "./components/SwitchStrategyModal";
 import type { ViewId } from "./lib/types";
 
 const ChartView = lazy(() => import("./views/ChartView").then((m) => ({ default: m.ChartView })));
+const MonitorView = lazy(() => import("./views/MonitorView").then((m) => ({ default: m.MonitorView })));
 const SignalsView = lazy(() => import("./views/SignalsView").then((m) => ({ default: m.SignalsView })));
 const BacktestView = lazy(() => import("./views/BacktestView").then((m) => ({ default: m.BacktestView })));
 const JournalView = lazy(() => import("./views/JournalView").then((m) => ({ default: m.JournalView })));
@@ -49,6 +50,7 @@ function Banner() {
 function View({ id }: { id: ViewId }) {
   switch (id) {
     case "constellation": return null; // rendered once, persistently, in Desk
+    case "monitor": return <MonitorView />;
     case "chart": return <ChartView />;
     case "signals": return <SignalsView />;
     case "backtest": return <BacktestView />;

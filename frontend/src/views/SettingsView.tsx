@@ -8,6 +8,7 @@ import { clearLocalSession, loadState } from "../lib/live";
 import type { Rules } from "../lib/types";
 import { Tip, useDebounced } from "../components/settings/common";
 import { AccountsSection } from "../components/settings/AccountsSection";
+import { AiConfigSection } from "../components/settings/AiConfigSection";
 import { StrategiesSection } from "../components/settings/StrategiesSection";
 
 const RULE_FIELDS: { k: keyof Rules; label: string; tip: string; step: number; basic?: boolean }[] = [
@@ -181,7 +182,7 @@ function Display() {
 }
 
 const TABS: { id: SettingsTab; label: string }[] = [
-  { id: "strategies", label: "Strategies" }, { id: "accounts", label: "Accounts" }, { id: "guardrails", label: "AEGIS guardrails" }, { id: "system", label: "System & display" },
+  { id: "ai", label: "AI Configuration" }, { id: "strategies", label: "Strategies" }, { id: "accounts", label: "Accounts" }, { id: "guardrails", label: "AEGIS guardrails" }, { id: "system", label: "System & display" },
 ];
 
 export function SettingsView() {
@@ -196,6 +197,7 @@ export function SettingsView() {
         ))}
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto pb-2">
+        {tab === "ai" && <AiConfigSection />}
         {tab === "strategies" && <StrategiesSection />}
         {tab === "accounts" && <AccountsSection />}
         {tab === "guardrails" && <Guardrails />}
