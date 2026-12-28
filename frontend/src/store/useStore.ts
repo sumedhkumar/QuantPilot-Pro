@@ -7,7 +7,7 @@ import type {
 import { safeStorage } from "../config/social";
 
 export const UI_STORE_KEY = "qp_ui_v2";
-export type SettingsTab = "strategies" | "accounts" | "guardrails" | "system";
+export type SettingsTab = "ai" | "strategies" | "accounts" | "guardrails" | "system";
 
 const store = safeStorage();
 const legacy = (k: string, d: boolean) => {
@@ -139,7 +139,7 @@ export const useStore = create<State>()(
       tourOpen: false,
       supportOpen: false,
       switchReq: null,
-      settingsTab: "strategies",
+      settingsTab: "ai",
       loaded: false,
       mode: "DEMO",
       banner: null,

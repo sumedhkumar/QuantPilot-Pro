@@ -125,3 +125,65 @@ def test_update_env_preserves_other_lines(tmp_path):
     from dotenv import dotenv_values
 
     assert dotenv_values(p)["MT5_PASSWORD"] == "p@ss word#1"
+
+
+def test_openai_compatible_and_ai_config_hot_reload(tmp_path):
+    from backend.config import Settings
+    from backend.core.engine import Engine
+    from backend.core.events import EventHub
+    from backend.core.llm import OpenAICompatibleClient, build_llm_from_ai_config
+
+    seen = {}
+
+    def handler(r: httpx.Request) -> httpx.Response:
+        seen["url"] = str(r.url)
+        seen["auth"] = r.headers.get("Authorization")
+        return _reply("OK")
+
+    c = OpenAICompatibleClient("sk-nv", "meta/llama-3.3-70b-instruct", "https://integrate.api.nvidia.com/v1",
+                               mode="nvidia", label="NVIDIA NIM", transport=httpx.MockTransport(handler))
+    assert c.complete("Reply OK", [{"role": "user", "content": "ping"}], json_mode=True) == "OK"
+    assert seen["url"] == "https://integrate.api.nvidia.com/v1/chat/completions"
+    assert seen["auth"] == "Bearer sk-nv"
+
+    s = Settings(db_path=str(tmp_path / "qp.db"), deepseek_api_key="", anthropic_api_key="", ai_provider="auto")
+    assert build_llm_from_ai_config({"mode": "auto", "active_provider": "openai",
+                                     "providers": {"openai": {"api_key": "sk-oai", "model": "gpt-4o-mini"}}}, s).mode == "openai"
+    assert build_llm_from_ai_config({"mode": "none", "active_provider": "openai",
+                                     "providers": {"openai": {"api_key": "sk-oai"}}}, s) is None
+
+    e = Engine(s, EventHub())
+    res = e.update_ai_config({"mode": "auto", "provider": "gemini", "api_key": "gm-secret-123", "model": "gemini-2.5-flash"})
+    assert res["ok"] and res["active_label"] == "Google Gemini" and res["active_model"] == "gemini-2.5-flash"
+    assert e.analyst.mode == "gemini"
+    assert "gm-secret-123" not in json.dumps(e.get_ai_config())
+    cleared = e.update_ai_config({"mode": "auto", "provider": "gemini", "clear_key": True})
+    assert cleared["ok"] and e.analyst.mode == "mock"
+
+
+def test_list_models_for_provider_grok_and_anthropic():
+    from backend.core.llm import list_models_for_provider
+
+    grok_transport = httpx.MockTransport(
+        lambda r: httpx.Response(200, json={"data": [{"id": "grok-3"}, {"id": "grok-3-mini"}]})
+        if str(r.url) == "https://api.x.ai/v1/models"
+        else httpx.Response(404)
+    )
+    models, err = list_models_for_provider("grok", "xai-key", "https://api.x.ai/v1", transport=grok_transport)
+    assert err is None and models == ["grok-3", "grok-3-mini"]
+
+    an_transport = httpx.MockTransport(
+        lambda r: httpx.Response(200, json={"data": [{"id": "claude-sonnet-4-5"}]})
+        if r.headers.get("x-api-key") == "sk-ant" and r.url.path == "/v1/models"
+        else httpx.Response(401)
+    )
+    models_a, err_a = list_models_for_provider("anthropic", "sk-ant", "https://api.anthropic.com", transport=an_transport)
+    assert err_a is None and models_a == ["claude-sonnet-4-5"]
+
+    ol_transport = httpx.MockTransport(
+        lambda r: httpx.Response(200, json={"data": [{"id": "llama3.2:latest"}, {"id": "qwen2.5:14b"}]})
+        if str(r.url) == "http://localhost:11434/v1/models"
+        else httpx.Response(404)
+    )
+    models_o, err_o = list_models_for_provider("ollama", "", "http://localhost:11434/v1", transport=ol_transport)
+    assert err_o is None and models_o == ["llama3.2:latest", "qwen2.5:14b"]

@@ -337,6 +337,38 @@ async def update_settings(body: SettingsBody) -> dict:
     return {"ok": True, "errors": [], **payload}
 
 
+class AiConfigBody(BaseModel):
+    mode: Optional[str] = None
+    provider: Optional[str] = None
+    api_key: Optional[str] = None
+    clear_key: bool = False
+    model: Optional[str] = None
+    base_url: Optional[str] = None
+    timeout_s: Optional[float] = None
+    activate: bool = True
+    prompt: Optional[str] = None
+
+
+@app.get("/api/ai-config")
+async def get_ai_config() -> dict:
+    return await asyncio.to_thread(eng().get_ai_config)
+
+
+@app.put("/api/ai-config")
+async def update_ai_config(body: AiConfigBody) -> dict:
+    return await asyncio.to_thread(eng().update_ai_config, body.model_dump())
+
+
+@app.post("/api/ai-config/connect")
+async def test_ai_connection(body: AiConfigBody) -> dict:
+    return await asyncio.to_thread(eng().test_ai_connection, body.model_dump())
+
+
+@app.post("/api/ai-config/test")
+async def test_ai_config(body: AiConfigBody) -> dict:
+    return await asyncio.to_thread(eng().test_ai_config, body.model_dump())
+
+
 class KillBody(BaseModel):
     engaged: bool
     close_all: bool = False
